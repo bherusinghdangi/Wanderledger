@@ -4,8 +4,9 @@ from dotenv import load_dotenv
 from sqlalchemy.pool import NullPool
 
 backend_dir = Path(__file__).resolve().parent.parent
-load_dotenv(backend_dir.parent / ".env", override=True)
-load_dotenv(backend_dir / ".env", override=True)
+# Load .env files without clobbering explicit runtime/OS environment variables
+load_dotenv(backend_dir.parent / ".env", override=False)
+load_dotenv(backend_dir / ".env", override=False)
 
 _IS_SERVERLESS = bool(os.getenv("VERCEL"))
 
@@ -52,7 +53,9 @@ class Config:
     )
     DATABASE_URL = os.getenv("DATABASE_URL") or _default_db
     if DATABASE_URL.startswith("postgres://"):
-        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif DATABASE_URL.startswith("postgresql://"):
+        DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
     SQLALCHEMY_DATABASE_URI = DATABASE_URL
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _build_engine_options(DATABASE_URL)
