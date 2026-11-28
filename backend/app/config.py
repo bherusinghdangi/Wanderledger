@@ -64,10 +64,10 @@ class Config:
 
     # LLM Providers (Hard Rule 5)
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini")
-    LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash")
+    LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
     FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "groq" if os.getenv("GROQ_API_KEY") else "nvidia").lower().strip()
     _default_fallback_model = (
-        "llama-3.3-70b-versatile"
+        "llama-3.1-8b-instant"
         if FALLBACK_PROVIDER == "groq"
         else "nvidia/nemotron-3.5-lightning-30b-a3b"
     )
@@ -103,7 +103,7 @@ class Config:
     GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
     GROQ_MODEL = os.getenv(
         "GROQ_MODEL",
-        FALLBACK_MODEL if FALLBACK_PROVIDER == "groq" else "llama-3.3-70b-versatile",
+        FALLBACK_MODEL if FALLBACK_PROVIDER == "groq" else "llama-3.1-8b-instant",
     )
 
     # External APIs

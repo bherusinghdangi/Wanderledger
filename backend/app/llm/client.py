@@ -96,35 +96,51 @@ def chat(
             api_key=provider["api_key"],
             base_url=provider["base_url"],
         )
-        model = provider["model"]
 
-        call_kwargs: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-        }
-        if tools:
-            call_kwargs["tools"] = tools
-        reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
-        if reasoning_effort and provider["id"] == "gemini":
-            call_kwargs["reasoning_effort"] = reasoning_effort
+        candidate_models = [provider["model"]]
+        if provider["id"] == "groq" and "llama-3.1-8b-instant" not in candidate_models:
+            candidate_models.append("llama-3.1-8b-instant")
 
-        # Try calling the provider with up to 3 retries on 429 RateLimitError
-        rate_limit_tries = 3
-        for attempt in range(rate_limit_tries):
-            try:
-                response = client.chat.completions.create(**call_kwargs)
-                return response
-            except RateLimitError as rle:
-                if attempt < rate_limit_tries - 1:
-                    # Exponential backoff with jitter
-                    backoff = (2 ** attempt) * 0.5 + random.uniform(0.1, 0.4)
-                    time.sleep(backoff)
-                    continue
-                else:
-                    last_errors.append(f"{provider['name']} 429 RateLimit after {rate_limit_tries} tries: {rle}")
-                    break  # Fall through to next provider
-            except (APIError, Exception) as exc:
-                last_errors.append(f"{provider['name']} failed: {exc}")
-                break  # Fall through to next provider
+        for current_model in candidate_models:
+            call_kwargs: Dict[str, Any] = {
+                "model": current_model,
+                "messages": messages,
+            }
+            if tools:
+                call_kwargs["tools"] = tools
+            reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
+            if reasoning_effort and provider["id"] == "gemini":
+                call_kwargs["reasoning_effort"] = reasoning_effort
+
+            # Try calling with retries on transient 429
+            rate_limit_tries = 3
+            model_succeeded = False
+            for attempt in range(rate_limit_tries):
+                try:
+                    response = client.chat.completions.create(**call_kwargs)
+                    return response
+                except RateLimitError as rle:
+                    err_msg = str(rle).lower()
+                    # If daily free tier quota is exhausted, don't sleep-retry; try next candidate model
+                    if "resource_exhausted" in err_msg or "daily" in err_msg or "quota" in err_msg:
+                        last_errors.append(f"{provider['name']} ({current_model}) Quota Exhausted: {rle}")
+                        break
+                    if attempt < rate_limit_tries - 1:
+                        backoff = (2 ** attempt) * 0.5 + random.uniform(0.1, 0.4)
+                        time.sleep(backoff)
+                        continue
+                    else:
+                        last_errors.append(f"{provider['name']} ({current_model}) 429 RateLimit: {rle}")
+                        break
+                except APIError as apie:
+                    # Model not found / access error (e.g. Groq 70b on free tier) -> try next candidate model
+                    if getattr(apie, "code", None) == "model_not_found" or getattr(apie, "status_code", None) == 404 or "does not exist" in str(apie).lower():
+                        last_errors.append(f"{provider['name']} ({current_model}) 404: {apie}")
+                        break
+                    last_errors.append(f"{provider['name']} ({current_model}) failed: {apie}")
+                    break
+                except Exception as exc:
+                    last_errors.append(f"{provider['name']} ({current_model}) failed: {exc}")
+                    break
 
     raise RuntimeError(f"All LLM providers failed. Errors: {'; '.join(last_errors)}")
