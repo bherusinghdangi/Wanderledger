@@ -2,8 +2,11 @@ import { useState, useRef, useCallback } from 'react';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 
 // In dev the Vite proxy forwards /api/* to Flask, so relative '' works seamlessly.
-// In production, same-origin deploys use '' and split deploys set VITE_API_URL.
-const API_BASE = (import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '');
+// In production, uses VITE_API_URL or defaults to the live Render backend.
+const API_BASE = (
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.PROD ? 'https://wanderledger.onrender.com' : '')
+).replace(/\/+$/, '');
 
 export function usePlanStream() {
   const [events, setEvents] = useState([]);

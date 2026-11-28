@@ -31,9 +31,26 @@ def create_app(config_class=Config) -> Flask:
             "error": "Rate limit exceeded (5 requests per minute). Please wait a moment and try again.",
         }), 429
 
-    # Restrict CORS to FRONTEND_ORIGIN (plus Render/Vercel hosts & local dev ports)
+    # Restrict CORS to FRONTEND_ORIGIN, Vercel domains, Render hosts & local dev ports
+    import re
     frontend_origin = app.config.get("FRONTEND_ORIGIN", "http://localhost:5173")
-    origins = [o.strip() for o in str(frontend_origin).split(",") if o.strip()]
+    origins = []
+    for o in str(frontend_origin).split(","):
+        cleaned = o.strip().rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+
+    # Automatically allow all Vercel deployments (production, branch, preview)
+    origins.append(re.compile(r"^https:\/\/.*\.vercel\.app$"))
+
+    # Also include Render host and known Vercel domains
+    for default_origin in (
+        "https://wanderledger-two.vercel.app",
+        "https://wanderledger.onrender.com",
+    ):
+        if default_origin not in origins:
+            origins.append(default_origin)
+
     for host_env in (
         "RENDER_EXTERNAL_URL",
         "VERCEL_URL",
@@ -43,6 +60,7 @@ def create_app(config_class=Config) -> Flask:
         host_val = os.getenv(host_env, "").strip()
         if host_val:
             origin_url = host_val if host_val.startswith(("http://", "https://")) else f"https://{host_val}"
+            origin_url = origin_url.rstrip("/")
             if origin_url not in origins:
                 origins.append(origin_url)
     if app.config.get("DEBUG", False):
