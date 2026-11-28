@@ -21,6 +21,8 @@ services:
         value: "false"
       - key: GEMINI_API_KEY
         sync: false
+      - key: GROQ_API_KEY
+        sync: false
       - key: NVIDIA_API_KEY
         sync: false
       - key: TAVILY_API_KEY
@@ -32,14 +34,14 @@ services:
       - key: LLM_MODEL
         value: gemini-3.5-flash
       - key: FALLBACK_PROVIDER
-        value: nvidia
+        value: groq
       - key: FALLBACK_MODEL
-        value: nvidia/nemotron-3.5-lightning-30b-a3b
+        value: llama-3.3-70b-versatile
       - key: AGENT_TIMEOUT_SECONDS
         value: "120"
       - key: ALLOW_LLM_ESTIMATES
         value: "true"
       - key: MAX_STEPS
-        value: "8"
+        value: "12"
       - key: MAX_REPLANS
         value: "2"

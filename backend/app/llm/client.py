@@ -27,21 +27,45 @@ def chat(
     provider: Optional[str] = None,
 ) -> Any:
     """Sends chat completion request with primary provider (Gemini OpenAI-compatible)
-    and fallback provider (NVIDIA NIM).
-    If provider is specified ('gemini' or 'nvidia'), forces that provider.
+    and fallback provider (Groq or NVIDIA NIM).
+    If provider is specified ('gemini', 'groq', or 'nvidia'), forces that provider.
     On 429: exponential backoff with jitter (3 tries), then falls through to next provider.
     Returns the OpenAI-format response including usage.
     """
-    gemini_model = os.getenv("GEMINI_MODEL") or os.getenv("LLM_MODEL") or getattr(Config, "GEMINI_MODEL", "gemini-3.5-flash")
-    nvidia_model = os.getenv("NVIDIA_MODEL") or os.getenv("FALLBACK_MODEL") or getattr(Config, "NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    fallback_provider = (
+        os.getenv("FALLBACK_PROVIDER") or getattr(Config, "FALLBACK_PROVIDER", "nvidia")
+    ).lower().strip()
 
-    providers = [
+    gemini_model = (
+        os.getenv("GEMINI_MODEL")
+        or os.getenv("LLM_MODEL")
+        or getattr(Config, "GEMINI_MODEL", "gemini-3.5-flash")
+    )
+    nvidia_model = (
+        os.getenv("NVIDIA_MODEL")
+        or (os.getenv("FALLBACK_MODEL") if fallback_provider == "nvidia" else None)
+        or getattr(Config, "NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    )
+    groq_model = (
+        os.getenv("GROQ_MODEL")
+        or (os.getenv("FALLBACK_MODEL") if fallback_provider == "groq" else None)
+        or getattr(Config, "GROQ_MODEL", "llama-3.3-70b-versatile")
+    )
+
+    all_providers = [
         {
             "id": "gemini",
             "name": "Gemini (Primary)",
             "api_key": os.getenv("GEMINI_API_KEY", getattr(Config, "GEMINI_API_KEY", "")),
             "base_url": os.getenv("GEMINI_BASE_URL", getattr(Config, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")),
             "model": gemini_model,
+        },
+        {
+            "id": "groq",
+            "name": "Groq (Fallback)",
+            "api_key": os.getenv("GROQ_API_KEY", getattr(Config, "GROQ_API_KEY", "")),
+            "base_url": os.getenv("GROQ_BASE_URL", getattr(Config, "GROQ_BASE_URL", "https://api.groq.com/openai/v1")),
+            "model": groq_model,
         },
         {
             "id": "nvidia",
@@ -54,10 +78,16 @@ def chat(
 
     if provider:
         p_name = provider.lower().strip()
-        matched = [p for p in providers if p_name in p["id"].lower() or p_name in p["name"].lower()]
+        matched = [p for p in all_providers if p_name in p["id"].lower() or p_name in p["name"].lower()]
         if not matched:
-            raise ValueError(f"Unknown provider '{provider}'. Available: gemini, nvidia")
+            raise ValueError(f"Unknown provider '{provider}'. Available: gemini, groq, nvidia")
         providers = matched
+    else:
+        primary = [p for p in all_providers if p["id"] == "gemini"]
+        fallback = [p for p in all_providers if p["id"] == fallback_provider]
+        if not fallback:
+            fallback = [p for p in all_providers if p["id"] == "nvidia"]
+        providers = primary + fallback
 
     last_errors = []
 
@@ -75,7 +105,7 @@ def chat(
         if tools:
             call_kwargs["tools"] = tools
         reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
-        if reasoning_effort:
+        if reasoning_effort and provider["id"] == "gemini":
             call_kwargs["reasoning_effort"] = reasoning_effort
 
         # Try calling the provider with up to 3 retries on 429 RateLimitError

@@ -115,3 +115,32 @@ def test_agent_timeout_seconds_env_used_for_client(monkeypatch):
             timeout=42.0,
             max_retries=0,
         )
+
+
+def test_groq_fallback_when_configured(monkeypatch):
+    monkeypatch.setenv("FALLBACK_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    primary_client = MagicMock()
+    primary_client.chat.completions.create.side_effect = APIError(
+        message="Primary unavailable", request=MagicMock(), body={}
+    )
+
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.return_value = make_mock_completion("groq-fallback")
+
+    def mock_create_client(api_key, base_url):
+        if "generativelanguage" in base_url:
+            return primary_client
+        elif "api.groq.com" in base_url:
+            return groq_client
+        raise ValueError(f"Unexpected base_url: {base_url}")
+
+    with patch("app.llm.client._create_openai_client", side_effect=mock_create_client):
+        resp = chat(messages=[{"role": "user", "content": "Plan trip"}])
+        assert resp.id == "chatcmpl-groq-fallback"
+        assert groq_client.chat.completions.create.call_count == 1
+        call_kwargs = groq_client.chat.completions.create.call_args[1]
+        assert call_kwargs["model"] == "llama-3.3-70b-versatile"
+        assert "reasoning_effort" not in call_kwargs

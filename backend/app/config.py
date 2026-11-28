@@ -65,8 +65,13 @@ class Config:
     # LLM Providers (Hard Rule 5)
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini")
     LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash")
-    FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "nvidia")
-    FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "groq" if os.getenv("GROQ_API_KEY") else "nvidia").lower().strip()
+    _default_fallback_model = (
+        "llama-3.3-70b-versatile"
+        if FALLBACK_PROVIDER == "groq"
+        else "nvidia/nemotron-3.5-lightning-30b-a3b"
+    )
+    FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", _default_fallback_model)
     AGENT_TIMEOUT_SECONDS = float(
         os.getenv("AGENT_TIMEOUT_SECONDS")
         or os.getenv("LLM_TIMEOUT_SECONDS")
@@ -93,6 +98,13 @@ class Config:
         "https://integrate.api.nvidia.com/v1"
     )
     NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", FALLBACK_MODEL)
+
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+    GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+    GROQ_MODEL = os.getenv(
+        "GROQ_MODEL",
+        FALLBACK_MODEL if FALLBACK_PROVIDER == "groq" else "llama-3.3-70b-versatile",
+    )
 
     # External APIs
     TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
