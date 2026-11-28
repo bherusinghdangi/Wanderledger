@@ -39,7 +39,7 @@ def chat(
     gemini_model = (
         os.getenv("GEMINI_MODEL")
         or os.getenv("LLM_MODEL")
-        or getattr(Config, "GEMINI_MODEL", "gemini-3.5-flash")
+        or getattr(Config, "GEMINI_MODEL", "gemini-3.8-flash")
     )
     nvidia_model = (
         os.getenv("NVIDIA_MODEL")
@@ -137,14 +137,18 @@ def chat(
                         last_errors.append(f"{provider['name']} ({current_model}) 429 RateLimit: {rle}")
                         break
                 except APIError as apie:
-                    # Model not found / access error -> discover active models via models.list()
-                    if getattr(apie, "code", None) == "model_not_found" or getattr(apie, "status_code", None) == 404 or "does not exist" in str(apie).lower():
+                    # Model not found / access error -> discover active models or switch to recommended Gemini model
+                    err_text = str(apie).lower()
+                    if getattr(apie, "code", None) == "model_not_found" or getattr(apie, "status_code", None) == 404 or "404" in err_text or "does not exist" in err_text or "no longer available" in err_text:
                         last_errors.append(f"{provider['name']} ({current_model}) 404: {apie}")
-                        if provider["id"] == "groq":
+                        if provider["id"] == "gemini" and current_model != "gemini-3.8-flash":
+                            if "gemini-3.8-flash" not in candidate_models:
+                                candidate_models.append("gemini-3.8-flash")
+                        elif provider["id"] == "groq":
                             try:
                                 active_models = [
                                     m.id for m in client.models.list().data
-                                    if "whisper" not in m.id.lower() and "guard" not in m.id.lower()
+                                    if "whisper" not in m.id.lower() and "guard" not in m.id.lower() and "orpheus" not in m.id.lower() and "allam" not in m.id.lower()
                                 ]
                                 for am in active_models:
                                     if am not in candidate_models:

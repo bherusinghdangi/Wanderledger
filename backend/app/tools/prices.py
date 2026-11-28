@@ -85,7 +85,7 @@ def search_prices(query: str) -> Union[SearchResults, Dict[str, str]]:
                 cleaned_results.append({
                     "title": str(item.get("title", "")),
                     "url": str(item.get("url", "")),
-                    "content": str(item.get("content", "")),
+                    "content": str(item.get("content", ""))[:500],
                 })
 
         return cleaned_results

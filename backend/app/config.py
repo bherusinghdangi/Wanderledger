@@ -64,7 +64,7 @@ class Config:
 
     # LLM Providers (Hard Rule 5)
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini")
-    LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+    LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.8-flash")
     FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "groq" if os.getenv("GROQ_API_KEY") else "nvidia").lower().strip()
     _default_fallback_model = (
         "llama-3.1-8b-instant"
