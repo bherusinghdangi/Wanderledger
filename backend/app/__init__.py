@@ -1,0 +1,57 @@
+import os
+from flask import Flask, jsonify
+from .config import Config
+from .extensions import cors, db, limiter
+from .api.health import health_bp
+from .api.plan import plan_bp
+from . import models  # Ensure models are discovered by SQLAlchemy
+
+
+def create_app(config_class=Config) -> Flask:
+    """Application factory for the WanderLedger backend."""
+    app = Flask(__name__)
+    app.config.from_object(config_class)
+
+    # Initialize extensions
+    db.init_app(app)
+    limiter.init_app(app)
+
+    @app.errorhandler(429)
+    def handle_rate_limit(exc):
+        return jsonify({
+            "error": "Rate limit exceeded (5 requests per minute). Please wait a moment and try again.",
+        }), 429
+
+    # Restrict CORS to FRONTEND_ORIGIN (plus Vercel preview/prod hosts & local dev ports)
+    frontend_origin = app.config.get("FRONTEND_ORIGIN", "http://localhost:5173")
+    origins = [o.strip() for o in str(frontend_origin).split(",") if o.strip()]
+    for host_env in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        host_val = os.getenv(host_env, "").strip()
+        if host_val:
+            origin_url = host_val if host_val.startswith(("http://", "https://")) else f"https://{host_val}"
+            if origin_url not in origins:
+                origins.append(origin_url)
+    if app.config.get("DEBUG", False):
+        for dev_origin in (
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+        ):
+            if dev_origin not in origins:
+                origins.append(dev_origin)
+    cors.init_app(
+        app,
+        resources={r"/*": {"origins": origins}},
+        supports_credentials=True,
+    )
+
+    # Register blueprints
+    app.register_blueprint(health_bp)
+    app.register_blueprint(plan_bp)
+
+    # Create database tables on startup
+    with app.app_context():
+        db.create_all()
+
+    return app

@@ -1,0 +1,96 @@
+import os
+import random
+import time
+from typing import Any, Dict, List, Optional
+from openai import OpenAI, RateLimitError, APIError
+from ..config import Config
+
+
+def _create_openai_client(api_key: str, base_url: str) -> OpenAI:
+    """Instantiates a synchronous OpenAI client configured with the given base_url."""
+    timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120.0"))
+    return OpenAI(
+        api_key=api_key or "missing-key",
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=0,
+    )
+
+
+def chat(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    provider: Optional[str] = None,
+) -> Any:
+    """Sends chat completion request with primary provider (Gemini OpenAI-compatible)
+    and fallback provider (NVIDIA NIM).
+    If provider is specified ('gemini' or 'nvidia'), forces that provider.
+    On 429: exponential backoff with jitter (3 tries), then falls through to next provider.
+    Returns the OpenAI-format response including usage.
+    """
+    gemini_model = os.getenv("GEMINI_MODEL") or os.getenv("LLM_MODEL") or getattr(Config, "GEMINI_MODEL", "gemini-3.5-flash")
+    nvidia_model = os.getenv("NVIDIA_MODEL") or os.getenv("FALLBACK_MODEL") or getattr(Config, "NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+
+    providers = [
+        {
+            "id": "gemini",
+            "name": "Gemini (Primary)",
+            "api_key": os.getenv("GEMINI_API_KEY", getattr(Config, "GEMINI_API_KEY", "")),
+            "base_url": os.getenv("GEMINI_BASE_URL", getattr(Config, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")),
+            "model": gemini_model,
+        },
+        {
+            "id": "nvidia",
+            "name": "NVIDIA NIM (Fallback)",
+            "api_key": os.getenv("NVIDIA_API_KEY", getattr(Config, "NVIDIA_API_KEY", "")),
+            "base_url": os.getenv("NVIDIA_BASE_URL", getattr(Config, "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")),
+            "model": nvidia_model,
+        },
+    ]
+
+    if provider:
+        p_name = provider.lower().strip()
+        matched = [p for p in providers if p_name in p["id"].lower() or p_name in p["name"].lower()]
+        if not matched:
+            raise ValueError(f"Unknown provider '{provider}'. Available: gemini, nvidia")
+        providers = matched
+
+    last_errors = []
+
+    for provider in providers:
+        client = _create_openai_client(
+            api_key=provider["api_key"],
+            base_url=provider["base_url"],
+        )
+        model = provider["model"]
+
+        call_kwargs: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+        }
+        if tools:
+            call_kwargs["tools"] = tools
+        reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
+        if reasoning_effort:
+            call_kwargs["reasoning_effort"] = reasoning_effort
+
+        # Try calling the provider with up to 3 retries on 429 RateLimitError
+        rate_limit_tries = 3
+        for attempt in range(rate_limit_tries):
+            try:
+                response = client.chat.completions.create(**call_kwargs)
+                return response
+            except RateLimitError as rle:
+                if attempt < rate_limit_tries - 1:
+                    # Exponential backoff with jitter
+                    backoff = (2 ** attempt) * 0.5 + random.uniform(0.1, 0.4)
+                    time.sleep(backoff)
+                    continue
+                else:
+                    last_errors.append(f"{provider['name']} 429 RateLimit after {rate_limit_tries} tries: {rle}")
+                    break  # Fall through to next provider
+            except (APIError, Exception) as exc:
+                last_errors.append(f"{provider['name']} failed: {exc}")
+                break  # Fall through to next provider
+
+    raise RuntimeError(f"All LLM providers failed. Errors: {'; '.join(last_errors)}")

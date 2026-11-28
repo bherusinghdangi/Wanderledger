@@ -1,0 +1,10 @@
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg, #0B0B0F);
+  color: var(--text, #F5F5F7);
+  -webkit-font-smoothing: antialiased;
+}
