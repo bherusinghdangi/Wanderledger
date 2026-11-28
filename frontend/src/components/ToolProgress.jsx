@@ -35,7 +35,43 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
     }
   }, [events, isCollapsed]);
 
-  if (!events || events.length === 0) return null;
+  if (!events || events.length === 0) {
+    if (isStreaming) {
+      return (
+        <div className="tool-progress-panel" aria-live="polite">
+          <div className="progress-summary-bar">
+            <div className="summary-left">
+              <span className="live-pill">
+                <span className="live-dot" /> Live Trace
+              </span>
+              <span className="summary-text">Starting research session...</span>
+            </div>
+          </div>
+          <div className="timeline-container">
+            <div className="timeline-item item-active">
+              <div className="timeline-icon icon-active">
+                <Loader2 size={14} className="spin-icon" />
+              </div>
+              <div className="timeline-body">
+                <div className="timeline-head">
+                  <span className="timeline-label">Initializing Agent</span>
+                  <span className="timeline-status">
+                    <span className="status-running">
+                      <Loader2 size={12} className="spin-icon" /> analyzing
+                    </span>
+                  </span>
+                </div>
+                <div className="timeline-query">
+                  Synthesizing destination parameters, weather constraints, and pricing criteria...
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return null;
+  }
 
   // Correlate tool_start, tool_end, replan
   const timeline = [];

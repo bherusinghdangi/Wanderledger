@@ -144,7 +144,7 @@ export default function App() {
 
           {/* Right Column: Execution, Empty State, or Results */}
           <section className="planner-viewport">
-            {events.length > 0 && (
+            {(events.length > 0 || isStreaming) && (
               <ToolProgress
                 events={events}
                 isStreaming={isStreaming}

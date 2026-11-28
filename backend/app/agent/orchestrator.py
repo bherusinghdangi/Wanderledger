@@ -453,6 +453,16 @@ def run_agent(
                     "content": json.dumps(result, default=str, ensure_ascii=False),
                 })
 
+        # Nudge agent to submit if approaching step limit
+        if step == max_steps - 2:
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Notice: You are approaching the step limit. In your next turn, you MUST call submit_itinerary "
+                    "with your complete itinerary for the entire trip using the places and price quotes gathered so far."
+                ),
+            })
+
     # MAX_STEPS exceeded without completing
     yield {
         "type": "error",
