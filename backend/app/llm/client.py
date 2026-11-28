@@ -8,7 +8,11 @@ from ..config import Config
 
 def _create_openai_client(api_key: str, base_url: str) -> OpenAI:
     """Instantiates a synchronous OpenAI client configured with the given base_url."""
-    timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120.0"))
+    timeout = float(
+        os.getenv("LLM_TIMEOUT_SECONDS")
+        or os.getenv("AGENT_TIMEOUT_SECONDS")
+        or getattr(Config, "AGENT_TIMEOUT_SECONDS", getattr(Config, "LLM_TIMEOUT_SECONDS", 120.0))
+    )
     return OpenAI(
         api_key=api_key or "missing-key",
         base_url=base_url,

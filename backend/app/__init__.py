@@ -1,5 +1,6 @@
 import os
 from flask import Flask, jsonify
+from werkzeug.middleware.proxy_fix import ProxyFix
 from .config import Config
 from .extensions import cors, db, limiter
 from .api.health import health_bp
@@ -12,6 +13,14 @@ def create_app(config_class=Config) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_class)
 
+    # Clear Postgres-specific engine options if tests override URI to SQLite
+    db_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
+    if db_uri.startswith("sqlite"):
+        app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {}
+
+    if not app.config.get("TESTING", False):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
     # Initialize extensions
     db.init_app(app)
     limiter.init_app(app)
@@ -22,10 +31,15 @@ def create_app(config_class=Config) -> Flask:
             "error": "Rate limit exceeded (5 requests per minute). Please wait a moment and try again.",
         }), 429
 
-    # Restrict CORS to FRONTEND_ORIGIN (plus Vercel preview/prod hosts & local dev ports)
+    # Restrict CORS to FRONTEND_ORIGIN (plus Render/Vercel hosts & local dev ports)
     frontend_origin = app.config.get("FRONTEND_ORIGIN", "http://localhost:5173")
     origins = [o.strip() for o in str(frontend_origin).split(",") if o.strip()]
-    for host_env in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+    for host_env in (
+        "RENDER_EXTERNAL_URL",
+        "VERCEL_URL",
+        "VERCEL_BRANCH_URL",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+    ):
         host_val = os.getenv(host_env, "").strip()
         if host_val:
             origin_url = host_val if host_val.startswith(("http://", "https://")) else f"https://{host_val}"

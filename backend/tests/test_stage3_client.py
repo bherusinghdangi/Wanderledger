@@ -99,3 +99,19 @@ def test_client_all_providers_fail_raises_runtime_error():
     with patch("app.llm.client._create_openai_client", side_effect=mock_create_client):
         with pytest.raises(RuntimeError, match="All LLM providers failed"):
             chat(messages=[{"role": "user", "content": "Plan trip"}])
+
+
+def test_agent_timeout_seconds_env_used_for_client(monkeypatch):
+    from app.llm.client import _create_openai_client
+
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setenv("AGENT_TIMEOUT_SECONDS", "42")
+
+    with patch("app.llm.client.OpenAI") as mock_openai:
+        _create_openai_client("test-key", "https://example.com/v1")
+        mock_openai.assert_called_once_with(
+            api_key="test-key",
+            base_url="https://example.com/v1",
+            timeout=42.0,
+            max_retries=0,
+        )

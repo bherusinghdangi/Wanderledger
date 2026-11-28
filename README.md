@@ -88,26 +88,28 @@ Wanderledger/
 
 ## Environment Variables
 
-Configure these in `.env` (for local development) and in Vercel Project Settings (for production):
+Configure these in `.env` / `backend/.env` (for local development) and in Render / Vercel Environment Settings (for production):
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (OpenAI-compatible endpoint) |
+| `LLM_MODEL` | No | `gemini-3.5-flash` | Primary model identifier |
+| `FALLBACK_MODEL` | No | `nvidia/nemotron-3.5-lightning-30b-a3b` | Fallback model identifier |
 | `NVIDIA_API_KEY` | Fallback | — | NVIDIA NIM API key for automatic fallback on rate limits/errors |
 | `TAVILY_API_KEY` | Yes | — | Tavily web search key for live pricing quotes |
 | `OPENTRIPMAP_API_KEY` | Yes | — | OpenTripMap key for venue lookup and `xid` verification |
-| `DATABASE_URL` | Prod | SQLite local | PostgreSQL URI (Supabase Supavisor pooler URI recommended for serverless) |
-| `LLM_PROVIDER` | No | `gemini` | Primary LLM provider |
-| `LLM_MODEL` | No | `gemini-3.5-flash` | Primary model identifier |
-| `FALLBACK_PROVIDER` | No | `nvidia` | Fallback LLM provider |
-| `FALLBACK_MODEL` | No | `nvidia/nemotron-3.5-lightning-30b-a3b` | Fallback model identifier |
-| `LLM_TIMEOUT_SECONDS` | No | `120.0` | Timeout per LLM completion request (seconds) |
+| `DATABASE_URL` | Prod | SQLite local | PostgreSQL URI (Supabase Supavisor pooler URI `:6543` supported) |
+| `ADMIN_TOKEN` | No | `""` | Admin secret token for protected operational tooling |
 | `FRONTEND_ORIGIN` | No | `http://localhost:5173` | Comma-separated allowed CORS origins |
+| `ALLOW_INSECURE_WEBHOOKS` | No | `false` | Rejects unverified webhooks when `false` |
 | `SECRET_KEY` | Prod | dev fallback | Flask secret key |
 | `ALLOW_LLM_ESTIMATES` | No | `true` | Permit unverified `llm_estimate` cost items (labeled clearly in UI) |
 | `MAX_STEPS` | No | `8` | Maximum tool/reasoning iterations per planning request |
 | `MAX_REPLANS` | No | `2` | Maximum automatic budget replanning iterations |
-| `VITE_API_URL` | No | `""` (relative) | Backend base URL for split-origin deploys; leave unset for same-origin Vercel Services / Vite proxy |
+| `AGENT_TIMEOUT_SECONDS` | No | `120` | Request timeout (seconds) for LLM/agent calls (also accepts `LLM_TIMEOUT_SECONDS`) |
+| `LLM_PROVIDER` | No | `gemini` | Primary LLM provider |
+| `FALLBACK_PROVIDER` | No | `nvidia` | Fallback LLM provider |
+| `VITE_API_URL` | No | `""` (relative) | Backend base URL for split-origin deploys (e.g. Render backend URL); leave unset for Vite proxy / Vercel Services |
 
 *(Open-Meteo weather and Frankfurter currency APIs require no API keys.)*
 
@@ -142,14 +144,22 @@ docker compose up --build
 
 ---
 
-## Deployment (Vercel + Supabase)
+## Deployment
+
+### Option A: Render Backend + Supabase + Split Frontend
 
 1. **Database (Supabase)**:
-   - Provision a Supabase PostgreSQL project (tables `trips` and `tool_logs` are created automatically via SQLAlchemy or migrations).
-   - Copy the **Shared Pooler (Supavisor) — Transaction Mode** (`:6543`, IPv4-compatible) connection string into `DATABASE_URL`. When running on Vercel (`VERCEL=1`), `backend/app/config.py` automatically configures SQLAlchemy `NullPool` and `sslmode=require`.
-2. **Hosting (Vercel Services)**:
-   - Root `vercel.json` defines two Vercel Services in one deployment: `frontend` (`frontend/`, Vite) and `backend` (`backend/`, Flask via `wsgi:app` with `maxDuration: 300`).
-   - All `/api/*` and `/health` traffic routes directly to the Flask backend on the same origin as the React SPA.
+   - Provision a Supabase PostgreSQL project (tables `trips` and `tool_logs` are created automatically on startup).
+   - Copy the **Shared Pooler (Supavisor) — Transaction Mode** (`:6543`, IPv4-compatible) connection string into `DATABASE_URL`. `backend/app/config.py` automatically configures SQLAlchemy `NullPool` and `sslmode=require`.
+2. **Backend (Render via `render.yaml`)**:
+   - Create a **New Blueprint** or **Web Service** on Render connected to this repository (`render.yaml` builds `./backend/Dockerfile` with Gunicorn `--worker-class gthread --workers 1 --threads 8 --timeout 300` and `/health` health check).
+   - Configure the environment variables (`GEMINI_API_KEY`, `NVIDIA_API_KEY`, `TAVILY_API_KEY`, `OPENTRIPMAP_API_KEY`, `DATABASE_URL`, `ADMIN_TOKEN`, `FRONTEND_ORIGIN`, `ALLOW_INSECURE_WEBHOOKS=false`, `MAX_STEPS=8`, `MAX_REPLANS=2`, `AGENT_TIMEOUT_SECONDS=120`).
+   - Update `FRONTEND_ORIGIN` to include your deployed frontend origin (comma-separated, e.g. `https://wanderledger.vercel.app,http://localhost:5173`), and set `VITE_API_URL=https://<your-render-service>.onrender.com` on your frontend.
+
+### Option B: Vercel Services + Supabase
+
+1. Root `vercel.json` defines two Vercel Services in one deployment: `frontend` (`frontend/`, Vite) and `backend` (`backend/`, Flask via `wsgi:app` with `maxDuration: 300`).
+2. All `/api/*` and `/health` traffic routes directly to the Flask backend on the same origin as the React SPA.
 
 ---
 

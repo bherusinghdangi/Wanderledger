@@ -39,6 +39,8 @@ class Config:
 
     # Flask & Security
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-in-production")
+    ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+    ALLOW_INSECURE_WEBHOOKS = os.getenv("ALLOW_INSECURE_WEBHOOKS", "false").lower() in ("true", "1", "yes")
     FLASK_ENV = os.getenv("FLASK_ENV", "development")
     DEBUG = FLASK_ENV == "development"
 
@@ -65,7 +67,16 @@ class Config:
     LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash")
     FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "nvidia")
     FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
-    LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "120.0"))
+    AGENT_TIMEOUT_SECONDS = float(
+        os.getenv("AGENT_TIMEOUT_SECONDS")
+        or os.getenv("LLM_TIMEOUT_SECONDS")
+        or "120"
+    )
+    LLM_TIMEOUT_SECONDS = float(
+        os.getenv("LLM_TIMEOUT_SECONDS")
+        or os.getenv("AGENT_TIMEOUT_SECONDS")
+        or "120.0"
+    )
 
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     # NOTE: Verify GEMINI_BASE_URL against Google's current documentation:

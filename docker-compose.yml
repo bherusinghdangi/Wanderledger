@@ -7,12 +7,15 @@ services:
       - "5000:5000"
     environment:
       - FLASK_ENV=production
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - FRONTEND_ORIGIN=http://localhost:5173
-      - DATABASE_URL=sqlite:///travel_planner.db
+      - ALLOW_INSECURE_WEBHOOKS=false
+      - DATABASE_URL=${DATABASE_URL:-sqlite:///travel_planner.db}
       - LLM_PROVIDER=gemini
       - LLM_MODEL=gemini-3.5-flash
       - FALLBACK_PROVIDER=nvidia
       - FALLBACK_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b
+      - AGENT_TIMEOUT_SECONDS=120
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - NVIDIA_API_KEY=${NVIDIA_API_KEY}
       - TAVILY_API_KEY=${TAVILY_API_KEY}
