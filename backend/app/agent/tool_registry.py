@@ -1,4 +1,5 @@
 from typing import Any, Dict, List
+from google.genai import types
 from ..tools.weather import get_weather
 from ..tools.places import search_places
 from ..tools.currency import get_exchange_rates
@@ -308,3 +309,18 @@ def dispatch(name: str, args: Dict[str, Any]) -> Any:
             return {"error": f"Unknown tool: '{name}'"}
     except Exception as exc:
         return {"error": str(exc)}
+
+
+def get_gemini_tools() -> List[types.Tool]:
+    """Converts TOOL_SCHEMAS into a list of google.genai types.Tool for Gemini function calling."""
+    declarations = []
+    for s in TOOL_SCHEMAS:
+        fn = s["function"]
+        declarations.append(
+            types.FunctionDeclaration(
+                name=fn["name"],
+                description=fn.get("description", ""),
+                parameters=fn.get("parameters"),
+            )
+        )
+    return [types.Tool(function_declarations=declarations)]

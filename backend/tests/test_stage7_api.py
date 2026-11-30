@@ -7,6 +7,7 @@ import pytest
 from app import create_app
 from app.config import Config
 from app.extensions import db
+from google.genai import types
 from app.models import ToolLog, Trip
 
 
@@ -22,24 +23,55 @@ class MockToolCall:
     def __init__(self, name: str, arguments: dict, call_id: str = "call_1"):
         self.id = call_id
         self.type = "function"
+        self.name = name
+        self.arguments = arguments
         self.function = MockFunction(name, arguments)
 
 
-class MockChoice:
-    def __init__(self, content: str = "", tool_calls=None):
-        self.message = MagicMock()
-        self.message.role = "assistant"
-        self.message.content = content
-        self.message.tool_calls = tool_calls
+def make_mock_gemini_response(content: str = "", tool_calls=None, prompt_tokens=25, completion_tokens=40, finish_reason=types.FinishReason.STOP):
+    parts = []
+    if content:
+        parts.append(types.Part.from_text(text=content))
+    if tool_calls:
+        for tc in tool_calls:
+            if isinstance(tc, types.Part):
+                parts.append(tc)
+            elif hasattr(tc, "function"):
+                name = tc.function.name
+                raw_args = tc.function.arguments
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                p = types.Part.from_function_call(name=name, args=args)
+                if hasattr(tc, "id"):
+                    p.function_call.id = tc.id
+                parts.append(p)
+            elif isinstance(tc, (list, tuple)):
+                parts.append(types.Part.from_function_call(name=tc[0], args=tc[1]))
+            elif isinstance(tc, dict):
+                parts.append(types.Part.from_function_call(name=tc.get("name"), args=tc.get("args", {})))
+
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=parts),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=prompt_tokens,
+            candidates_token_count=completion_tokens,
+            total_token_count=prompt_tokens + completion_tokens,
+        ),
+    )
 
 
 class MockResponse:
-    def __init__(self, content: str = "", tool_calls=None, prompt_tokens=25, completion_tokens=40):
-        self.choices = [MockChoice(content=content, tool_calls=tool_calls)]
-        self.usage = MagicMock(
+    def __new__(cls, content: str = "", tool_calls=None, prompt_tokens=25, completion_tokens=40, finish_reason=types.FinishReason.STOP):
+        return make_mock_gemini_response(
+            content=content,
+            tool_calls=tool_calls,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
+            finish_reason=finish_reason,
         )
 
 
@@ -48,13 +80,42 @@ class ScriptedLLM:
         self.responses = list(responses)
         self.calls = []
 
-    def __call__(self, messages, tools=None):
-        self.calls.append({"messages": list(messages), "tools": tools})
+    def __call__(self, contents=None, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
+        messages = kwargs.get("messages")
+        if messages is None and contents:
+            messages = []
+            for c in contents:
+                msg_dict = {"role": getattr(c, "role", "user")}
+                parts_text = []
+                for p in getattr(c, "parts", []):
+                    if getattr(p, "text", None):
+                        parts_text.append(p.text)
+                    elif getattr(p, "function_call", None):
+                        msg_dict.setdefault("tool_calls", []).append({
+                            "id": getattr(p.function_call, "id", None) or f"call_{p.function_call.name}",
+                            "name": p.function_call.name,
+                            "args": p.function_call.args,
+                        })
+                    elif getattr(p, "function_response", None):
+                        msg_dict["name"] = p.function_response.name
+                        msg_dict["response"] = p.function_response.response
+                msg_dict["content"] = "".join(parts_text) if parts_text else None
+                messages.append(msg_dict)
+
+        self.calls.append({
+            "contents": list(contents) if contents else [],
+            "messages": messages or [],
+            "model": model,
+            "tools": tools,
+            "system_instruction": system_instruction,
+            "max_output_tokens": max_output_tokens,
+            **kwargs,
+        })
         if not self.responses:
             raise RuntimeError("ScriptedLLM exhausted all scripted responses")
         resp = self.responses.pop(0)
         if callable(resp):
-            return resp(messages, tools)
+            return resp(contents=contents, model=model, tools=tools, **kwargs)
         return resp
 
 

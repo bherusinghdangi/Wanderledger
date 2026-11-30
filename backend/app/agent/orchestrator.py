@@ -1,94 +1,34 @@
+from decimal import Decimal
 import json
+import logging
+import os
 from typing import Any, Dict, Generator, List, Optional, Union
+import uuid
+
+from google.genai import types
+from ..budget.engine import check_budget, summarize
 from ..config import Config
-from ..schemas.trip_request import TripRequest
+from ..llm.client import generate_content
 from ..schemas.itinerary import Itinerary
-from ..budget.engine import summarize, check_budget
+from ..schemas.trip_request import TripRequest
 from ..tools.currency import get_rates
-from .tool_registry import TOOL_SCHEMAS, dispatch
-from .verification import RunContext, verify_activity, verify_evidence
 from .prompts import build_system_prompt, build_user_prompt
-from ..llm.client import chat
+from .tool_registry import dispatch, get_gemini_tools
+from .verification import RunContext, verify_activity, verify_evidence
 
-
-def _extract_tool_call_info(tc: Any):
-    """Safely extracts id, name, args dict, and raw json string from a tool call."""
-    if isinstance(tc, dict):
-        call_id = tc.get("id", "call_default")
-        fn = tc.get("function", {})
-        if isinstance(fn, dict):
-            name = fn.get("name", "")
-            raw_args = fn.get("arguments", "{}")
-        else:
-            name = getattr(fn, "name", "")
-            raw_args = getattr(fn, "arguments", "{}")
-    else:
-        call_id = getattr(tc, "id", "call_default")
-        fn = getattr(tc, "function", None)
-        name = getattr(fn, "name", "") if fn else ""
-        raw_args = getattr(fn, "arguments", "{}") if fn else "{}"
-
-    if isinstance(raw_args, dict):
-        tool_args = raw_args
-        raw_json_str = json.dumps(raw_args, default=str)
-    else:
-        raw_json_str = str(raw_args) if raw_args is not None else "{}"
-        try:
-            tool_args = json.loads(raw_json_str) if raw_json_str else {}
-        except Exception as exc:
-            tool_args = {"__parse_error__": str(exc), "raw": raw_json_str}
-
-    return call_id, name, tool_args, raw_json_str
-
-
-def _extract_tool_call_extra(tc: Any) -> Any:
-    """Extracts provider-specific extra_content (e.g., Gemini thought_signature) if present."""
-    if isinstance(tc, dict):
-        extra = tc.get("extra_content")
-        if extra is None and tc.get("thought_signature"):
-            extra = {"thought_signature": tc.get("thought_signature")}
-    else:
-        extra = getattr(tc, "extra_content", None)
-        if extra is None:
-            model_extra = getattr(tc, "model_extra", None)
-            if isinstance(model_extra, dict):
-                extra = model_extra.get("extra_content")
-                if extra is None and model_extra.get("thought_signature"):
-                    extra = {"thought_signature": model_extra.get("thought_signature")}
-        if extra is None:
-            sig = getattr(tc, "thought_signature", None)
-            if sig:
-                extra = {"thought_signature": sig}
-    return extra if isinstance(extra, dict) else None
-
-
-def _extract_thought_signature(tc: Any) -> Optional[str]:
-    """Finds thought_signature in tc, tc.function, model_extra, or extra_content."""
-    for obj in [tc, getattr(tc, "function", None) if not isinstance(tc, dict) else tc.get("function")]:
-        if obj is None:
-            continue
-        if isinstance(obj, dict):
-            if obj.get("thought_signature"):
-                return str(obj["thought_signature"])
-            extra = obj.get("extra_content")
-            if isinstance(extra, dict) and extra.get("thought_signature"):
-                return str(extra["thought_signature"])
-        else:
-            sig = getattr(obj, "thought_signature", None)
-            if sig:
-                return str(sig)
-            model_extra = getattr(obj, "model_extra", None)
-            if isinstance(model_extra, dict):
-                if model_extra.get("thought_signature"):
-                    return str(model_extra["thought_signature"])
-                extra = model_extra.get("extra_content")
-                if isinstance(extra, dict) and extra.get("thought_signature"):
-                    return str(extra["thought_signature"])
-    return None
+logger = logging.getLogger("travel_planner.orchestrator")
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] [travel_planner.orchestrator] %(message)s"
+    )
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
 
 
 def _parse_json_container(val: Any) -> Any:
-    """Parses JSON-stringified list/object values emitted by some OpenAI-compat providers."""
+    """Parses JSON-stringified list/object values emitted by some LLM providers."""
     if isinstance(val, str):
         s = val.strip()
         if s.startswith(("[", "{")):
@@ -102,7 +42,7 @@ def _parse_json_container(val: Any) -> Any:
 
 
 def _normalize_submit_args(args: Any) -> Any:
-    """Normalizes structural fields of submit_itinerary without altering text fields like quote/reason."""
+    """Normalizes structural fields of submit_itinerary without altering text fields."""
     if not isinstance(args, dict):
         return args
     out = dict(args)
@@ -135,130 +75,184 @@ def _normalize_submit_args(args: Any) -> Any:
     return out
 
 
-def _extract_message_and_tools(response: Any):
-    """Safely extracts message content and tool_calls list from an OpenAI-format response."""
-    if isinstance(response, dict):
-        choices = response.get("choices", [])
-        first_choice = choices[0] if choices else {}
-        if isinstance(first_choice, dict):
-            msg = first_choice.get("message", {})
-        else:
-            msg = getattr(first_choice, "message", None)
-    else:
-        choices = getattr(response, "choices", [])
-        first_choice = choices[0] if choices else None
-        if isinstance(first_choice, dict):
-            msg = first_choice.get("message", {})
-        else:
-            msg = getattr(first_choice, "message", None) if first_choice else None
-
-    if msg is None:
-        return "", None
-
-    if isinstance(msg, dict):
-        content = msg.get("content") or ""
-        tool_calls = msg.get("tool_calls")
-    else:
-        content = getattr(msg, "content", "") or ""
-        tool_calls = getattr(msg, "tool_calls", None)
-
-    return content, tool_calls
-
-
-def run_agent(
-    req: Union[TripRequest, Dict[str, Any]],
-    llm_chat: Any = chat,
-    max_steps: Optional[int] = None,
-    max_replans: Optional[int] = None,
-    allow_llm_estimates: Optional[bool] = None,
+def _run_single_attempt(
+    model_name: str,
+    req: TripRequest,
+    llm_generate: Any,
+    max_steps: int,
+    max_replans: int,
+    allow_llm_estimates: bool,
+    gemini_tools: List[types.Tool],
+    max_output_tokens: int,
+    initial_contents: Optional[List[types.Content]] = None,
+    initial_context: Optional[RunContext] = None,
     initial_messages: Optional[List[Dict[str, Any]]] = None,
-    run_context: Optional[RunContext] = None,
 ) -> Generator[Dict[str, Any], None, None]:
-    """Autonomous ReAct agent orchestrator for travel itinerary and budget planning.
-    Yields events:
-      - {"type": "tool_start", "data": {"tool": name, "args": args}}
-      - {"type": "tool_end", "data": {"tool": name, "result": result}}
-      - {"type": "replan", "data": {"replan_count": int, "over_by": Decimal, "instruction": str}}
-      - {"type": "final", "data": {"itinerary": Itinerary, "summary": SummaryResult, "verdict": BudgetCheckResult, "over_budget": bool}}
-      - {"type": "error", "data": {"message": str}}
-    """
-    if isinstance(req, dict):
-        req = TripRequest.model_validate(req)
-
-    if max_steps is None:
-        max_steps = int(getattr(Config, "MAX_STEPS", 8))
-    if max_replans is None:
-        max_replans = int(getattr(Config, "MAX_REPLANS", 2))
-    if allow_llm_estimates is None:
-        allow_llm_estimates = bool(getattr(Config, "ALLOW_LLM_ESTIMATES", True))
-
-    ctx = run_context if run_context is not None else RunContext()
+    """Executes a single end-to-end agent planning attempt on a specific Gemini model."""
+    ctx = initial_context if initial_context is not None else RunContext()
     ctx.trip_start = req.start_date
     ctx.trip_end = req.end_date
-    replan_count = 0
-    if initial_messages:
-        messages: List[Dict[str, Any]] = list(initial_messages)
+
+    user_prompt_text = build_user_prompt(req)
+    system_prompt_text = build_system_prompt()
+
+    # Conversation history: raw types.Content objects kept unchanged
+    if initial_contents:
+        raw_contents: List[types.Content] = list(initial_contents)
+        normalized_messages: List[Dict[str, Any]] = [
+            {"role": "system", "content": system_prompt_text},
+            {"role": "user", "content": user_prompt_text},
+        ]
+    elif initial_messages:
+        raw_contents = []
+        for msg in initial_messages:
+            role = msg.get("role")
+            content = msg.get("content") or ""
+            if role == "user":
+                raw_contents.append(
+                    types.Content(role="user", parts=[types.Part.from_text(text=content)])
+                )
+            elif role == "assistant":
+                parts = []
+                if content:
+                    parts.append(types.Part.from_text(text=content))
+                if msg.get("tool_calls"):
+                    for tc in msg["tool_calls"]:
+                        tc_name = tc.get("name") or (tc.get("function", {}).get("name") if isinstance(tc.get("function"), dict) else None)
+                        tc_args = tc.get("args") or (tc.get("function", {}).get("arguments") if isinstance(tc.get("function"), dict) else {})
+                        if isinstance(tc_args, str):
+                            try:
+                                tc_args = json.loads(tc_args)
+                            except Exception:
+                                pass
+                        if tc_name:
+                            p = types.Part.from_function_call(name=tc_name, args=tc_args)
+                            if tc.get("id"):
+                                p.function_call.id = tc["id"]
+                            parts.append(p)
+                if parts:
+                    raw_contents.append(types.Content(role="model", parts=parts))
+            elif role == "tool":
+                tool_name = msg.get("name") or "tool"
+                tool_res = msg.get("content")
+                try:
+                    tool_res_obj = json.loads(tool_res) if isinstance(tool_res, str) else tool_res
+                except Exception:
+                    tool_res_obj = {"result": tool_res}
+                raw_contents.append(
+                    types.Content(role="user", parts=[types.Part.from_function_response(name=tool_name, response=tool_res_obj)])
+                )
+        normalized_messages = list(initial_messages)
     else:
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt()},
-            {"role": "user", "content": build_user_prompt(req)},
+        raw_contents = [
+            types.Content(role="user", parts=[types.Part.from_text(text=user_prompt_text)])
+        ]
+        normalized_messages = [
+            {"role": "system", "content": system_prompt_text},
+            {"role": "user", "content": user_prompt_text},
         ]
 
+    replan_count = 0
+    retried_short_output = False
+
     for step in range(max_steps):
-        try:
-            response = llm_chat(messages, tools=TOOL_SCHEMAS)
-        except Exception as exc:
-            yield {
-                "type": "error",
-                "data": {"message": f"LLM provider error: {exc}"},
-            }
-            return
+        response = llm_generate(
+            contents=raw_contents,
+            model=model_name,
+            tools=gemini_tools,
+            system_instruction=system_prompt_text,
+            max_output_tokens=max_output_tokens,
+        )
 
-        content, tool_calls = _extract_message_and_tools(response)
+        candidate = response.candidates[0] if response.candidates else None
+        if not candidate:
+            raise RuntimeError(f"Gemini returned no candidates on model {model_name}")
 
-        # Handle reply with no tool call (nudge it to call submit_itinerary)
-        if not tool_calls:
-            messages.append({"role": "assistant", "content": content})
-            messages.append({
-                "role": "user",
-                "content": (
-                    "Please continue planning and call submit_itinerary with your completed itinerary, "
-                    "or call research tools if you need more information."
-                ),
-            })
+        finish_reason = getattr(candidate, "finish_reason", None)
+        finish_reason_str = str(finish_reason).upper() if finish_reason else ""
+        is_max_tokens = (
+            finish_reason == types.FinishReason.MAX_TOKENS
+            or "MAX_TOKENS" in finish_reason_str
+        )
+
+        # Extract function calls from candidate content parts in exact order
+        function_calls = []
+        has_malformed_args = False
+        if candidate.content and candidate.content.parts:
+            for part in candidate.content.parts:
+                if part.function_call:
+                    function_calls.append(part.function_call)
+                    if not isinstance(part.function_call.args, dict):
+                        has_malformed_args = True
+
+        # Requirement 6: Check finish reason or malformed args; send one corrective message and retry once
+        if (is_max_tokens or has_malformed_args) and not retried_short_output:
+            logger.warning(
+                "Gemini output cut off or args malformed on model %s (finish_reason=%s). Retrying once with corrective message.",
+                model_name,
+                finish_reason,
+            )
+            retried_short_output = True
+            if candidate.content:
+                raw_contents.append(candidate.content)
+            corrective_msg = "shorter: at most 6 items per day, names under 60 characters"
+            raw_contents.append(
+                types.Content(role="user", parts=[types.Part.from_text(text=corrective_msg)])
+            )
+            normalized_messages.append({"role": "user", "content": corrective_msg})
             continue
 
-        # Record assistant tool call message
-        assistant_entry: Dict[str, Any] = {
-            "role": "assistant",
-            "content": content if content else None,
-            "tool_calls": [],
-        }
-        for tc in tool_calls:
-            tc_id, tc_name, _, raw_json_str = _extract_tool_call_info(tc)
-            tc_entry: Dict[str, Any] = {
-                "id": tc_id,
-                "type": "function",
-                "function": {
-                    "name": tc_name,
-                    "arguments": raw_json_str,
-                },
-            }
-            sig = _extract_thought_signature(tc)
-            if sig:
-                tc_entry["thought_signature"] = sig
-                tc_entry["function"]["thought_signature"] = sig
-                tc_entry["extra_content"] = {"thought_signature": sig}
-            else:
-                extra_content = _extract_tool_call_extra(tc)
-                if extra_content:
-                    tc_entry["extra_content"] = extra_content
-            assistant_entry["tool_calls"].append(tc_entry)
-        messages.append(assistant_entry)
+        # Handle reply with no function calls (nudge to submit or research)
+        if not function_calls:
+            text_reply = ""
+            if candidate.content and candidate.content.parts:
+                text_reply = "".join(p.text for p in candidate.content.parts if getattr(p, "text", None))
+            if candidate.content:
+                raw_contents.append(candidate.content)
+            nudge_msg = (
+                "Please continue planning and call submit_itinerary with your completed itinerary, "
+                "or call research tools if you need more information."
+            )
+            raw_contents.append(
+                types.Content(role="user", parts=[types.Part.from_text(text=nudge_msg)])
+            )
+            normalized_messages.append({"role": "assistant", "content": text_reply})
+            normalized_messages.append({"role": "user", "content": nudge_msg})
+            continue
 
-        # Process each tool call
-        for tc in tool_calls:
-            call_id, tool_name, tool_args, _ = _extract_tool_call_info(tc)
+        # Requirement 3: Keep the model's response Content exactly as returned (all parts including thought_signature)
+        # Store the raw candidate.content directly in raw_contents history.
+        raw_contents.append(candidate.content)
+
+        # Normalized copy for logging/testing
+        model_text = None
+        if candidate.content and candidate.content.parts:
+            text_list = [p.text for p in candidate.content.parts if getattr(p, "text", None)]
+            if text_list:
+                model_text = "".join(text_list)
+
+        normalized_messages.append({
+            "role": "assistant",
+            "content": model_text,
+            "tool_calls": [
+                {
+                    "id": getattr(fc, "id", None) or f"call_{fc.name}",
+                    "name": fc.name,
+                    "args": fc.args,
+                }
+                for fc in function_calls
+            ],
+        })
+
+        # Process function calls in exact order
+        user_response_parts: List[types.Part] = []
+        itinerary_submitted = False
+        itinerary_final_data: Optional[Dict[str, Any]] = None
+
+        for fc in function_calls:
+            tool_name = fc.name
+            tool_args = dict(fc.args) if isinstance(fc.args, dict) else {}
+            call_id = getattr(fc, "id", None) or f"call_{tool_name}"
 
             yield {
                 "type": "tool_start",
@@ -280,11 +274,14 @@ def run_agent(
                         "type": "tool_end",
                         "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
@@ -296,7 +293,9 @@ def run_agent(
                         verification_failures.extend(act_errs)
                     for item in day.items:
                         if item.source == "web":
-                            ev_errs = verify_evidence(item, ctx, trip_start=req.start_date, trip_end=req.end_date)
+                            ev_errs = verify_evidence(
+                                item, ctx, trip_start=req.start_date, trip_end=req.end_date
+                            )
                             verification_failures.extend(ev_errs)
 
                 if verification_failures:
@@ -307,11 +306,14 @@ def run_agent(
                         "type": "tool_end",
                         "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
@@ -333,15 +335,18 @@ def run_agent(
                         "type": "tool_end",
                         "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
-                # Step 4d: Code attaches weather from RunContext and fetches rates with get_rates
+                # Step 4d: Attach weather forecast
                 weather_forecast = ctx.weather
                 for day in itinerary.days:
                     day_weather = None
@@ -382,6 +387,7 @@ def run_agent(
                         day_weather = {"forecast": None, "note": "No weather forecast available"}
                     day.weather = day_weather
 
+                # Currency conversion rates
                 rates = get_rates(itinerary)
                 if isinstance(rates, dict) and "error" in rates:
                     tool_result = {"error": f"Currency exchange rate error: {rates['error']}"}
@@ -389,11 +395,14 @@ def run_agent(
                         "type": "tool_end",
                         "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
@@ -407,11 +416,14 @@ def run_agent(
                         "type": "tool_end",
                         "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
@@ -433,47 +445,45 @@ def run_agent(
                     }
                     yield {
                         "type": "tool_end",
-                        "data": {
-                            "tool": tool_name,
-                            "name": tool_name,
-                            "result": tool_result,
-                        },
+                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
                     }
-                    messages.append({
+                    user_response_parts.append(
+                        types.Part.from_function_response(name=tool_name, response=tool_result)
+                    )
+                    normalized_messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                        "content": json.dumps(tool_result, default=str),
                     })
                     continue
 
-                # Finished (either within budget, OR over budget after max_replans reached)
+                # Successful final itinerary
                 tool_result = {"ok": True, "over_budget": is_over}
-                messages.append({
+                yield {
+                    "type": "tool_end",
+                    "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
+                }
+                user_response_parts.append(
+                    types.Part.from_function_response(name=tool_name, response=tool_result)
+                )
+                normalized_messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": tool_name,
-                    "content": json.dumps(tool_result, default=str, ensure_ascii=False),
+                    "content": json.dumps(tool_result, default=str),
                 })
-                yield {
-                    "type": "tool_end",
-                    "data": {
-                        "tool": tool_name,
-                        "name": tool_name,
-                        "result": tool_result,
-                    },
+                itinerary_submitted = True
+                itinerary_final_data = {
+                    "itinerary": itinerary,
+                    "summary": summary,
+                    "verdict": verdict,
+                    "over_budget": is_over,
+                    "model": model_name,
+                    "model_used": model_name,
+                    "messages": normalized_messages,
                 }
-                yield {
-                    "type": "final",
-                    "data": {
-                        "itinerary": itinerary,
-                        "summary": summary,
-                        "verdict": verdict,
-                        "over_budget": is_over,
-                        "messages": messages,
-                    },
-                }
-                return
+                break
 
             else:
                 # Normal research tool dispatch
@@ -481,34 +491,155 @@ def run_agent(
                 ctx.record_tool_result(tool_name, result)
                 yield {
                     "type": "tool_end",
-                    "data": {
-                        "tool": tool_name,
-                        "name": tool_name,
-                        "result": result,
-                    },
+                    "data": {"tool": tool_name, "name": tool_name, "result": result},
                 }
-                messages.append({
+                user_response_parts.append(
+                    types.Part.from_function_response(
+                        name=tool_name,
+                        response=result if isinstance(result, dict) else {"result": result},
+                    )
+                )
+                normalized_messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": tool_name,
-                    "content": json.dumps(result, default=str, ensure_ascii=False),
+                    "content": json.dumps(result, default=str),
                 })
+
+        # Replay one user Content with all function responses in the same order
+        raw_contents.append(types.Content(role="user", parts=user_response_parts))
+
+        if itinerary_submitted and itinerary_final_data is not None:
+            yield {
+                "type": "final",
+                "data": itinerary_final_data,
+            }
+            return
 
         # Nudge agent to submit if approaching step limit
         if step == max_steps - 2:
-            messages.append({
-                "role": "user",
-                "content": (
-                    "Notice: You are approaching the step limit. In your next turn, you MUST call submit_itinerary "
-                    "with your complete itinerary for the entire trip using the places and price quotes gathered so far."
-                ),
-            })
+            nudge_limit = (
+                "Notice: You are approaching the step limit. In your next turn, you MUST call submit_itinerary "
+                "with your complete itinerary for the entire trip using the places and price quotes gathered so far."
+            )
+            raw_contents.append(
+                types.Content(role="user", parts=[types.Part.from_text(text=nudge_limit)])
+            )
+            normalized_messages.append({"role": "user", "content": nudge_limit})
 
-    # MAX_STEPS exceeded without completing
     yield {
         "type": "error",
         "data": {
             "message": f"Maximum steps ({max_steps}) exceeded without submitting a final itinerary.",
-            "messages": messages,
         },
     }
+    return
+
+
+def run_agent(
+    req: Union[TripRequest, Dict[str, Any]],
+    llm_chat: Any = None,
+    max_steps: Optional[int] = None,
+    max_replans: Optional[int] = None,
+    allow_llm_estimates: Optional[bool] = None,
+    initial_messages: Optional[List[Any]] = None,
+    run_context: Optional[RunContext] = None,
+    model: Optional[str] = None,
+) -> Generator[Dict[str, Any], None, None]:
+    """Autonomous Gemini agent orchestrator with run-level failover.
+    - Uses official google-genai SDK.
+    - If primary model fails or exhausts retries, restarts the run from scratch on FALLBACK_MODEL.
+    - Yields events: tool_start, tool_end, replan, final, error.
+    """
+    if isinstance(req, dict):
+        req = TripRequest.model_validate(req)
+
+    steps_limit = int(max_steps if max_steps is not None else getattr(Config, "MAX_STEPS", 8))
+    replans_limit = int(max_replans if max_replans is not None else getattr(Config, "MAX_REPLANS", 2))
+    estimates_allowed = bool(
+        allow_llm_estimates if allow_llm_estimates is not None else getattr(Config, "ALLOW_LLM_ESTIMATES", True)
+    )
+    max_tokens = int(getattr(Config, "LLM_MAX_OUTPUT_TOKENS", 8192))
+    gemini_tools = get_gemini_tools()
+
+    llm_func = llm_chat if llm_chat is not None else generate_content
+
+    # Determine primary and fallback models
+    primary_model = (
+        model
+        or os.getenv("LLM_MODEL")
+        or getattr(Config, "LLM_MODEL", "")
+    )
+    fallback_model = (
+        os.getenv("FALLBACK_MODEL")
+        or getattr(Config, "FALLBACK_MODEL", "")
+    )
+
+    models_to_try: List[str] = []
+    if primary_model:
+        models_to_try.append(primary_model)
+    if fallback_model and fallback_model not in models_to_try:
+        models_to_try.append(fallback_model)
+
+    if not models_to_try:
+        req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
+        yield {
+            "type": "error",
+            "data": {
+                "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
+                "request_id": req_id,
+            },
+        }
+        return
+
+    for model_idx, current_model in enumerate(models_to_try):
+        is_fallback = model_idx > 0
+        if is_fallback:
+            logger.warning(
+                "Primary model failed. Restarting agent run from scratch on fallback model: %s",
+                current_model,
+            )
+            yield {
+                "type": "replan",
+                "data": {
+                    "replan_count": 0,
+                    "over_by": Decimal("0.00"),
+                    "instruction": f"Primary model failed. Restarting planning on fallback model: {current_model}",
+                },
+            }
+
+        try:
+            # Fresh start: fresh history and fresh RunContext for every run attempt
+            for event in _run_single_attempt(
+                model_name=current_model,
+                req=req,
+                llm_generate=llm_func,
+                max_steps=steps_limit,
+                max_replans=replans_limit,
+                allow_llm_estimates=estimates_allowed,
+                gemini_tools=gemini_tools,
+                max_output_tokens=max_tokens,
+                initial_context=run_context if not is_fallback else None,
+                initial_messages=initial_messages if not is_fallback else None,
+            ):
+                yield event
+            return  # Run completed successfully on this model
+
+        except Exception as exc:
+            logger.error(
+                "Run on model %s failed: %s",
+                current_model,
+                exc,
+                exc_info=True,
+            )
+            if model_idx == len(models_to_try) - 1:
+                # All models failed; emit clean client-facing error with request_id (no provider details!)
+                req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
+                yield {
+                    "type": "error",
+                    "data": {
+                        "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
+                        "request_id": req_id,
+                    },
+                }
+                return

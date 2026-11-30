@@ -135,9 +135,19 @@ def create_plan():
             current_tool_name = None
             last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
-            def tracking_chat(messages, tools=None):
-                resp = llm_chat_fn(messages, tools=tools)
-                if hasattr(resp, "usage") and resp.usage:
+            def tracking_chat(contents, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
+                resp = llm_chat_fn(
+                    contents=contents,
+                    model=model,
+                    tools=tools,
+                    system_instruction=system_instruction,
+                    max_output_tokens=max_output_tokens,
+                    **kwargs,
+                )
+                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+                    last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
+                    last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
+                elif hasattr(resp, "usage") and resp.usage:
                     last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
                     last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
                 return resp
@@ -207,7 +217,7 @@ def create_plan():
                 return
             except Exception as exc:
                 logger.exception("Unexpected error streaming trip %s: %s", trip_id, exc)
-                yield _format_sse("error", {"message": str(exc)})
+                yield _format_sse("error", {"message": f"The AI service is busy or unavailable. Please retry. (request_id: {trip_id})"})
                 return
 
     response = Response(
@@ -285,9 +295,19 @@ def chat_edit():
             current_tool_name = None
             last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
-            def tracking_chat(msgs, tools=None):
-                resp = llm_chat_fn(msgs, tools=tools)
-                if hasattr(resp, "usage") and resp.usage:
+            def tracking_chat(contents, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
+                resp = llm_chat_fn(
+                    contents=contents,
+                    model=model,
+                    tools=tools,
+                    system_instruction=system_instruction,
+                    max_output_tokens=max_output_tokens,
+                    **kwargs,
+                )
+                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+                    last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
+                    last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
+                elif hasattr(resp, "usage") and resp.usage:
                     last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
                     last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
                 return resp
@@ -360,7 +380,7 @@ def chat_edit():
                 return
             except Exception as exc:
                 logger.exception("Unexpected error in chat stream for trip %s: %s", trip.id, exc)
-                yield _format_sse("error", {"message": str(exc)})
+                yield _format_sse("error", {"message": f"The AI service is busy or unavailable. Please retry. (request_id: {trip.id})"})
                 return
 
     response = Response(

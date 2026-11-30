@@ -1,146 +1,112 @@
+import os
+from pathlib import Path
+import re
 from unittest.mock import MagicMock, patch
 import pytest
-from openai import RateLimitError, APIError
-from app.llm.client import chat
+
+from google.genai import types
+from google.genai.errors import APIError
+from app.llm.client import generate_content, chat, _extract_retry_delay, _get_status_code
 
 
-def make_mock_completion(provider_name: str):
-    mock_resp = MagicMock()
-    mock_resp.id = f"chatcmpl-{provider_name}"
-    mock_resp.choices = [
-        MagicMock(message=MagicMock(content=f"Hello from {provider_name}", role="assistant"))
-    ]
-    mock_resp.usage = MagicMock(prompt_tokens=10, completion_tokens=20, total_tokens=30)
-    return mock_resp
+def make_mock_response(model_name: str = "gemini-2.5-flash", prompt_tokens: int = 25, completion_tokens: int = 40):
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=f"Response from {model_name}")],
+                ),
+                finish_reason=types.FinishReason.STOP,
+            )
+        ],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=prompt_tokens,
+            candidates_token_count=completion_tokens,
+            total_token_count=prompt_tokens + completion_tokens,
+        ),
+    )
 
 
-def test_primary_provider_success():
+class MockAPIError(APIError):
+    def __init__(self, message: str, code: int):
+        self.code = code
+        self.message = message
+        super().__init__(code=code, response_json={"error": {"code": code, "message": message}})
+
+
+def test_primary_gemini_success():
     mock_client = MagicMock()
-    mock_client.chat.completions.create.return_value = make_mock_completion("gemini-primary")
+    mock_client.models.generate_content.return_value = make_mock_response("gemini-2.5-flash")
 
-    with patch("app.llm.client._create_openai_client", return_value=mock_client):
-        resp = chat(messages=[{"role": "user", "content": "Plan my trip"}])
-        assert resp.id == "chatcmpl-gemini-primary"
-        assert resp.usage.total_tokens == 30
-        assert mock_client.chat.completions.create.call_count == 1
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text="Plan trip")])]
+    resp = generate_content(contents=contents, model="gemini-2.5-flash", client=mock_client)
+
+    assert mock_client.models.generate_content.call_count == 1
+    assert resp.usage_metadata.prompt_token_count == 25
+    assert resp.usage_metadata.candidates_token_count == 40
 
 
-def test_client_fallback_on_429():
-    # Primary returns 429 3 times -> backoff with jitter -> fallback succeeds
-    primary_client = MagicMock()
-    # Create realistic RateLimitError
-    rle = RateLimitError(
-        message="Rate limit exceeded",
-        response=MagicMock(status_code=429, headers={}),
-        body={"error": {"message": "Rate limit exceeded"}},
-    )
-    primary_client.chat.completions.create.side_effect = rle
+def test_client_429_then_success():
+    """Requirement: 429 gets exponential backoff with jitter (3 tries), then succeeds."""
+    mock_client = MagicMock()
+    err_429 = MockAPIError("Resource exhausted: Rate limit exceeded (retry in 1.5s)", code=429)
+    success_resp = make_mock_response("gemini-2.5-flash")
 
-    fallback_client = MagicMock()
-    fallback_client.chat.completions.create.return_value = make_mock_completion("nvidia-fallback")
+    mock_client.models.generate_content.side_effect = [err_429, err_429, success_resp]
 
-    def mock_create_client(api_key, base_url):
-        if "generativelanguage" in base_url:
-            return primary_client
-        return fallback_client
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text="Plan trip")])]
+    with patch("time.sleep", return_value=None) as mock_sleep:
+        resp = generate_content(contents=contents, model="gemini-2.5-flash", client=mock_client)
 
-    with patch("app.llm.client._create_openai_client", side_effect=mock_create_client), \
-         patch("time.sleep", return_value=None) as mock_sleep:
-        resp = chat(messages=[{"role": "user", "content": "Plan trip"}])
-
-        # Primary was retried 3 times on 429
-        assert primary_client.chat.completions.create.call_count == 3
-        # Sleep was called for backoff with jitter
+        assert mock_client.models.generate_content.call_count == 3
         assert mock_sleep.call_count == 2
-        # Fallback was called once and succeeded
-        assert fallback_client.chat.completions.create.call_count == 1
-        assert resp.id == "chatcmpl-nvidia-fallback"
-        assert resp.usage.total_tokens == 30
+        # Ensure sleep delay extracted the retry delay of 1.5s (+ jitter)
+        first_sleep_arg = mock_sleep.call_args_list[0][0][0]
+        assert first_sleep_arg >= 1.5
+        assert resp.usage_metadata.prompt_token_count == 25
 
 
-def test_client_fallback_on_provider_error():
-    # Primary raises 500 APIError -> falls through to fallback
-    primary_client = MagicMock()
-    api_err = APIError(
-        message="Internal server error",
-        request=MagicMock(),
-        body={"error": {"message": "Internal error"}},
-    )
-    primary_client.chat.completions.create.side_effect = api_err
+def test_client_400_not_retried():
+    """Requirement: 400 errors are not retried and are logged in full."""
+    mock_client = MagicMock()
+    err_400 = MockAPIError("Invalid argument: Function call is missing thought_signature", code=400)
+    mock_client.models.generate_content.side_effect = err_400
 
-    fallback_client = MagicMock()
-    fallback_client.chat.completions.create.return_value = make_mock_completion("nvidia-fallback")
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text="Plan trip")])]
+    with patch("time.sleep", return_value=None) as mock_sleep:
+        with pytest.raises(APIError) as exc_info:
+            generate_content(contents=contents, model="gemini-2.5-flash", client=mock_client)
 
-    def mock_create_client(api_key, base_url):
-        if "generativelanguage" in base_url:
-            return primary_client
-        return fallback_client
-
-    with patch("app.llm.client._create_openai_client", side_effect=mock_create_client):
-        resp = chat(messages=[{"role": "user", "content": "Plan trip"}])
-
-        assert primary_client.chat.completions.create.call_count == 1
-        assert fallback_client.chat.completions.create.call_count == 1
-        assert resp.id == "chatcmpl-nvidia-fallback"
+        assert exc_info.value.code == 400
+        # Exactly 1 call, zero sleeps
+        assert mock_client.models.generate_content.call_count == 1
+        assert mock_sleep.call_count == 0
 
 
-def test_client_all_providers_fail_raises_runtime_error():
-    primary_client = MagicMock()
-    primary_client.chat.completions.create.side_effect = Exception("Primary down")
+def test_extract_retry_delay():
+    exc = Exception("Rate limit: please retry in 5.2s")
+    delay = _extract_retry_delay(exc)
+    assert delay == 5.2
 
-    fallback_client = MagicMock()
-    fallback_client.chat.completions.create.side_effect = Exception("Fallback down")
-
-    def mock_create_client(api_key, base_url):
-        if "generativelanguage" in base_url:
-            return primary_client
-        return fallback_client
-
-    with patch("app.llm.client._create_openai_client", side_effect=mock_create_client):
-        with pytest.raises(RuntimeError, match="All LLM providers failed"):
-            chat(messages=[{"role": "user", "content": "Plan trip"}])
+    exc2 = Exception("RateLimit: {'retryDelay': '3.0s'}")
+    delay2 = _extract_retry_delay(exc2)
+    assert delay2 == 3.0
 
 
-def test_agent_timeout_seconds_env_used_for_client(monkeypatch):
-    from app.llm.client import _create_openai_client
-
-    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
-    monkeypatch.setenv("AGENT_TIMEOUT_SECONDS", "42")
-
-    with patch("app.llm.client.OpenAI") as mock_openai:
-        _create_openai_client("test-key", "https://example.com/v1")
-        mock_openai.assert_called_once_with(
-            api_key="test-key",
-            base_url="https://example.com/v1",
-            timeout=42.0,
-            max_retries=0,
-        )
-
-
-def test_groq_fallback_when_configured(monkeypatch):
-    monkeypatch.setenv("FALLBACK_PROVIDER", "groq")
-    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-key")
-    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-
-    primary_client = MagicMock()
-    primary_client.chat.completions.create.side_effect = APIError(
-        message="Primary unavailable", request=MagicMock(), body={}
+def test_grep_no_groq_openai_nvidia_imports():
+    """Requirement: a grep test that no Groq/OpenAI/NVIDIA import exists in app code."""
+    app_dir = Path(__file__).resolve().parent.parent / "app"
+    forbidden_pattern = re.compile(
+        r"^\s*(?:import\s+(?:openai|groq|nvidia)|from\s+(?:openai|groq|nvidia))\b",
+        re.IGNORECASE,
     )
 
-    groq_client = MagicMock()
-    groq_client.chat.completions.create.return_value = make_mock_completion("groq-fallback")
+    violations = []
+    for py_file in app_dir.rglob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        for line_num, line in enumerate(content.splitlines(), start=1):
+            if forbidden_pattern.search(line):
+                violations.append(f"{py_file.name}:{line_num}: {line.strip()}")
 
-    def mock_create_client(api_key, base_url):
-        if "generativelanguage" in base_url:
-            return primary_client
-        elif "api.groq.com" in base_url:
-            return groq_client
-        raise ValueError(f"Unexpected base_url: {base_url}")
-
-    with patch("app.llm.client._create_openai_client", side_effect=mock_create_client):
-        resp = chat(messages=[{"role": "user", "content": "Plan trip"}])
-        assert resp.id == "chatcmpl-groq-fallback"
-        assert groq_client.chat.completions.create.call_count == 1
-        call_kwargs = groq_client.chat.completions.create.call_args[1]
-        assert call_kwargs["model"] == "llama-3.3-70b-versatile"
-        assert "reasoning_effort" not in call_kwargs
+    assert not violations, f"Forbidden imports found in app code:\n" + "\n".join(violations)

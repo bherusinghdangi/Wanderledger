@@ -5,6 +5,7 @@ import json
 from unittest.mock import MagicMock, patch
 import pytest
 
+from google.genai import types
 from app.agent.orchestrator import run_agent
 from app.config import Config
 from app.schemas.trip_request import TripRequest
@@ -22,21 +23,50 @@ class MockToolCall:
     def __init__(self, name: str, arguments: dict, call_id: str = "call_1"):
         self.id = call_id
         self.type = "function"
+        self.name = name
+        self.arguments = arguments
         self.function = MockFunction(name, arguments)
 
 
-class MockChoice:
-    def __init__(self, content: str = "", tool_calls=None):
-        self.message = MagicMock()
-        self.message.role = "assistant"
-        self.message.content = content
-        self.message.tool_calls = tool_calls
+def make_mock_gemini_response(content: str = "", tool_calls=None, finish_reason=types.FinishReason.STOP):
+    parts = []
+    if content:
+        parts.append(types.Part.from_text(text=content))
+    if tool_calls:
+        for tc in tool_calls:
+            if isinstance(tc, types.Part):
+                parts.append(tc)
+            elif hasattr(tc, "function"):
+                name = tc.function.name
+                raw_args = tc.function.arguments
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                p = types.Part.from_function_call(name=name, args=args)
+                if hasattr(tc, "id"):
+                    p.function_call.id = tc.id
+                parts.append(p)
+            elif isinstance(tc, (list, tuple)):
+                parts.append(types.Part.from_function_call(name=tc[0], args=tc[1]))
+            elif isinstance(tc, dict):
+                parts.append(types.Part.from_function_call(name=tc.get("name"), args=tc.get("args", {})))
+
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=parts),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=20,
+            candidates_token_count=30,
+            total_token_count=50,
+        ),
+    )
 
 
 class MockResponse:
-    def __init__(self, content: str = "", tool_calls=None):
-        self.choices = [MockChoice(content=content, tool_calls=tool_calls)]
-        self.usage = MagicMock(prompt_tokens=20, completion_tokens=30, total_tokens=50)
+    def __new__(cls, content: str = "", tool_calls=None, finish_reason=types.FinishReason.STOP):
+        return make_mock_gemini_response(content=content, tool_calls=tool_calls, finish_reason=finish_reason)
 
 
 class ScriptedLLM:
@@ -46,13 +76,42 @@ class ScriptedLLM:
         self.responses = list(responses)
         self.calls = []
 
-    def __call__(self, messages, tools=None):
-        self.calls.append({"messages": list(messages), "tools": tools})
+    def __call__(self, contents=None, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
+        messages = kwargs.get("messages")
+        if messages is None and contents:
+            messages = []
+            for c in contents:
+                msg_dict = {"role": getattr(c, "role", "user")}
+                parts_text = []
+                for p in getattr(c, "parts", []):
+                    if getattr(p, "text", None):
+                        parts_text.append(p.text)
+                    elif getattr(p, "function_call", None):
+                        msg_dict.setdefault("tool_calls", []).append({
+                            "id": getattr(p.function_call, "id", None) or f"call_{p.function_call.name}",
+                            "name": p.function_call.name,
+                            "args": p.function_call.args,
+                        })
+                    elif getattr(p, "function_response", None):
+                        msg_dict["name"] = p.function_response.name
+                        msg_dict["response"] = p.function_response.response
+                msg_dict["content"] = "".join(parts_text) if parts_text else None
+                messages.append(msg_dict)
+
+        self.calls.append({
+            "contents": list(contents) if contents else [],
+            "messages": messages or [],
+            "model": model,
+            "tools": tools,
+            "system_instruction": system_instruction,
+            "max_output_tokens": max_output_tokens,
+            **kwargs,
+        })
         if not self.responses:
             raise RuntimeError("ScriptedLLM ran out of scripted responses")
         resp = self.responses.pop(0)
         if callable(resp):
-            return resp(messages, tools)
+            return resp(contents=contents, model=model, tools=tools, **kwargs)
         return resp
 
 
@@ -458,3 +517,196 @@ def test_final_messages_close_submit_tool_call(sample_request):
     assert msgs[-1]["role"] == "tool"
     assert msgs[-1]["tool_call_id"] == "call_sub_final"
     assert msgs[-1]["name"] == "submit_itinerary"
+
+
+def make_sample_context():
+    from app.agent.verification import RunContext
+    ctx = RunContext()
+    ctx.record_tool_result("search_places", make_mock_dispatch()("search_places", {"city": "Paris"}))
+    ctx.record_tool_result("search_prices", make_mock_dispatch()("search_prices", {"query": "Paris"}))
+    return ctx
+
+
+def test_history_replay_keeps_signature_parts_unchanged_and_in_order(sample_request):
+    """Requirement: history replay keeps signature parts unchanged and in order."""
+    itinerary_data = get_base_itinerary()
+    ctx = make_sample_context()
+
+    # Create part with thought_signature
+    sig_part = types.Part.from_function_call(name="get_weather", args={"city": "Paris"})
+    sig_part.thought_signature = b"thought_signature_verified_bytes_12345"
+
+    resp1 = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=[sig_part]),
+                finish_reason=types.FinishReason.STOP,
+            )
+        ]
+    )
+    resp2 = MockResponse(tool_calls=[MockToolCall("submit_itinerary", itinerary_data, "call_sub")])
+
+    fake_llm = ScriptedLLM([resp1, resp2])
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=make_mock_dispatch()):
+        events = list(run_agent(sample_request, llm_chat=fake_llm, run_context=ctx))
+
+    assert len(fake_llm.calls) == 2
+    # Turn 2 must send raw_contents preserving thought_signature on model part
+    call2_contents = fake_llm.calls[1]["contents"]
+    assert len(call2_contents) == 3
+    # 0: initial user prompt
+    assert call2_contents[0].role == "user"
+    # 1: model turn replay with thought_signature preserved exactly
+    assert call2_contents[1].role == "model"
+    assert len(call2_contents[1].parts) == 1
+    assert call2_contents[1].parts[0].thought_signature == b"thought_signature_verified_bytes_12345"
+    assert call2_contents[1].parts[0].function_call.name == "get_weather"
+    # 2: user function response turn
+    assert call2_contents[2].role == "user"
+    assert call2_contents[2].parts[0].function_response.name == "get_weather"
+
+    final_event = next(e for e in events if e["type"] == "final")
+    assert final_event is not None
+
+
+def test_parallel_function_call_replay_order(sample_request):
+    """Requirement: parallel function-call replay order: model Content with all calls, then one user Content with all responses in same order."""
+    itinerary_data = get_base_itinerary()
+    ctx = make_sample_context()
+
+    part1 = types.Part.from_function_call(name="get_weather", args={"city": "Paris"})
+    part2 = types.Part.from_function_call(name="search_places", args={"city": "Paris"})
+
+    resp1 = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=[part1, part2]),
+                finish_reason=types.FinishReason.STOP,
+            )
+        ]
+    )
+    resp2 = MockResponse(tool_calls=[MockToolCall("submit_itinerary", itinerary_data, "call_sub")])
+
+    fake_llm = ScriptedLLM([resp1, resp2])
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=make_mock_dispatch()):
+        events = list(run_agent(sample_request, llm_chat=fake_llm, run_context=ctx))
+
+    assert len(fake_llm.calls) == 2
+    call2_contents = fake_llm.calls[1]["contents"]
+    assert len(call2_contents) == 3
+
+    # Model turn contains both function calls in order
+    model_turn = call2_contents[1]
+    assert model_turn.role == "model"
+    assert len(model_turn.parts) == 2
+    assert model_turn.parts[0].function_call.name == "get_weather"
+    assert model_turn.parts[1].function_call.name == "search_places"
+
+    # User response turn contains both function responses in the same order
+    user_turn = call2_contents[2]
+    assert user_turn.role == "user"
+    assert len(user_turn.parts) == 2
+    assert user_turn.parts[0].function_response.name == "get_weather"
+    assert user_turn.parts[1].function_response.name == "search_places"
+
+
+def test_run_level_failover_primary_fails_restarts_on_fallback(sample_request, monkeypatch):
+    """Requirement: primary fails so the whole run restarts on fallback with fresh history."""
+    monkeypatch.setenv("LLM_MODEL", "gemini-primary-model")
+    monkeypatch.setenv("FALLBACK_MODEL", "gemini-fallback-model")
+
+    itinerary_data = get_base_itinerary()
+
+    call_histories = []
+
+    def mock_llm(contents=None, model=None, **kwargs):
+        call_histories.append({"model": model, "contents": list(contents) if contents else []})
+        if model == "gemini-primary-model":
+            raise RuntimeError("Primary model quota exceeded")
+        elif model == "gemini-fallback-model":
+            # Fallback model runs normal research then submit
+            if len(call_histories) == 2:
+                return MockResponse(tool_calls=[MockToolCall("search_places", {"city": "Paris"}, "call_pl")])
+            elif len(call_histories) == 3:
+                return MockResponse(tool_calls=[MockToolCall("search_prices", {"query": "Paris"}, "call_pr")])
+            return MockResponse(tool_calls=[MockToolCall("submit_itinerary", itinerary_data, "call_sub")])
+        raise ValueError(f"Unexpected model: {model}")
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=make_mock_dispatch()):
+        events = list(run_agent(sample_request, llm_chat=mock_llm))
+
+    # Verify primary failed on call 0 and fallback started on call 1
+    assert len(call_histories) >= 2
+    assert call_histories[0]["model"] == "gemini-primary-model"
+    assert call_histories[1]["model"] == "gemini-fallback-model"
+
+    # Fallback must start with a fresh history (only the 1 initial user content turn)
+    assert len(call_histories[1]["contents"]) == 1
+
+    event_types = [e["type"] for e in events]
+    assert "replan" in event_types
+    assert "final" in event_types
+
+    final_event = next(e for e in events if e["type"] == "final")
+    assert final_event["data"]["model_used"] == "gemini-fallback-model"
+
+
+def test_max_tokens_triggers_one_corrective_retry(sample_request):
+    """Requirement: MAX_TOKENS triggers one corrective retry."""
+    itinerary_data = get_base_itinerary()
+    ctx = make_sample_context()
+
+    # First turn truncated with MAX_TOKENS
+    cut_off_resp = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text="Here is your itine...")],
+                ),
+                finish_reason=types.FinishReason.MAX_TOKENS,
+            )
+        ]
+    )
+    # Corrected turn submits successfully
+    success_resp = MockResponse(tool_calls=[MockToolCall("submit_itinerary", itinerary_data, "call_sub")])
+
+    fake_llm = ScriptedLLM([cut_off_resp, success_resp])
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=make_mock_dispatch()):
+        events = list(run_agent(sample_request, llm_chat=fake_llm, run_context=ctx))
+
+    assert len(fake_llm.calls) == 2
+    second_call_contents = fake_llm.calls[1]["contents"]
+    # Verify corrective message was appended
+    corrective_part = second_call_contents[-1].parts[0]
+    assert "shorter: at most 6 items per day, names under 60 characters" in corrective_part.text
+
+    final_event = next(e for e in events if e["type"] == "final")
+    assert final_event is not None
+
+
+def test_client_error_message_no_provider_details(sample_request, monkeypatch):
+    """Requirement: client error message contains no provider details."""
+    monkeypatch.setenv("LLM_MODEL", "gemini-primary-model")
+    monkeypatch.setenv("FALLBACK_MODEL", "gemini-fallback-model")
+
+    def mock_llm(contents=None, model=None, **kwargs):
+        raise RuntimeError("Internal Google GenerativeLanguage 503 Provider Crash with detailed stack trace")
+
+    events = list(run_agent(sample_request, llm_chat=mock_llm))
+
+    assert len(events) == 2  # replan (for fallback restart), then error
+    error_event = next(e for e in events if e["type"] == "error")
+    msg = error_event["data"]["message"]
+
+    assert "The AI service is busy or unavailable. Please retry." in msg
+    assert "request_id:" in msg
+    assert "google" not in msg.lower()
+    assert "gemini" not in msg.lower()
+    assert "crash" not in msg.lower()
+    assert "stack trace" not in msg.lower()
+    assert "generativelanguage" not in msg.lower()
+

@@ -102,11 +102,6 @@ def check_api_keys(providers: List[str]) -> None:
         if not gemini_key or not str(gemini_key).strip():
             missing.append("GEMINI_API_KEY")
 
-    if "nvidia" in providers:
-        nvidia_key = os.getenv("NVIDIA_API_KEY") or getattr(Config, "NVIDIA_API_KEY", "")
-        if not nvidia_key or not str(nvidia_key).strip():
-            missing.append("NVIDIA_API_KEY")
-
     if missing:
         print("\n" + "=" * 60)
         print("MISSING REQUIRED API KEYS:")
@@ -277,13 +272,13 @@ def main():
     parser = argparse.ArgumentParser(description="Stage 6 Real-Provider Smoke Test")
     parser.add_argument(
         "--provider",
-        choices=["gemini", "nvidia", "all"],
-        default="all",
-        help="LLM provider to test ('gemini', 'nvidia', or 'all' for each configured provider)",
+        choices=["gemini"],
+        default="gemini",
+        help="LLM provider to test ('gemini')",
     )
     args = parser.parse_args()
 
-    providers_to_test = ["gemini", "nvidia"] if args.provider == "all" else [args.provider]
+    providers_to_test = ["gemini"]
 
     # Verify keys
     check_api_keys(providers_to_test)

@@ -76,16 +76,16 @@ def search_prices(query: str) -> Union[SearchResults, Dict[str, str]]:
         data = resp.json()
         raw_results = data.get("results", [])
 
-        # Returns a list of {title, url, content} and nothing else
+        # Returns at most 5 results with 800 characters each, truncated inside the tool
         cleaned_results = SearchResults()
         if isinstance(raw_results, list):
-            for item in raw_results:
+            for item in raw_results[:5]:
                 if not isinstance(item, dict):
                     continue
                 cleaned_results.append({
                     "title": str(item.get("title", "")),
                     "url": str(item.get("url", "")),
-                    "content": str(item.get("content", ""))[:500],
+                    "content": str(item.get("content", ""))[:800],
                 })
 
         return cleaned_results

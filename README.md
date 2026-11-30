@@ -11,7 +11,7 @@
 - **Deterministic FX & Budget Math**: Exchange rates are fetched from **Frankfurter** (`api.frankfurter.dev`), and all day subtotals, category totals, per-traveler multipliers, and remaining/over-budget checks run in pure Python `Decimal` logic (`app/budget/engine.py`).
 - **Autonomous Replanning Loop**: If verified itinerary costs exceed the requested budget, the orchestrator triggers structured `replan` feedback (up to `MAX_REPLANS`) so the agent adjusts flights, lodging, or activities while preserving factual evidence.
 - **Live SSE Streaming & Follow-Up Chat**: Real-time `tool_start`, `tool_end`, `replan`, `final`, and `error` events stream over Server-Sent Events (`@microsoft/fetch-event-source`), with conversation state and tool telemetry persisted for iterative refinements via `/api/chat`.
-- **LLM Primary + Fallback Resilience**: Synchronous OpenAI-compatible client swaps between **Gemini** (primary) and **NVIDIA NIM** (fallback) with exponential-backoff retries on HTTP 429 rate limits and configurable request timeouts (`LLM_TIMEOUT_SECONDS`).
+- **LLM Primary + Fallback Resilience**: Direct Gemini integration via the official `google-genai` SDK with full thought signature preservation, automatic run-level failover from primary model to fallback model on a fresh run, and exponential backoff on HTTP 429 / 5xx errors.
 
 ---
 
@@ -20,9 +20,9 @@
 | Layer | Technologies |
 | --- | --- |
 | **Frontend** | React 18, Vite 6, Recharts, Lucide Icons, `@microsoft/fetch-event-source`, plain CSS design tokens |
-| **Backend** | Python 3.11+, Flask 3, Pydantic v2, Flask-SQLAlchemy, Flask-CORS, Flask-Limiter, `openai` SDK, `httpx` |
+| **Backend** | Python 3.11+, Flask 3, Pydantic v2, Flask-SQLAlchemy, Flask-CORS, Flask-Limiter, `google-genai` SDK, `httpx` |
 | **Database** | PostgreSQL (Supabase + Supavisor pooler in production) / SQLite (local development) |
-| **External APIs** | Gemini API, NVIDIA NIM, Tavily Search, OpenTripMap, Open-Meteo (weather), Frankfurter (FX rates) |
+| **External APIs** | Gemini API, Tavily Search, OpenTripMap, Open-Meteo (weather), Frankfurter (FX rates) |
 | **Deployment** | Vercel Services (Vite static SPA + Flask Python Function) |
 
 ---
@@ -36,7 +36,7 @@ Wanderledger/
 │   │   ├── agent/          # ReAct orchestrator, prompts, tool schemas, quote/place verification
 │   │   ├── api/            # Flask blueprints (health, /api/plan SSE, /api/chat SSE, /api/plan/:id)
 │   │   ├── budget/         # Deterministic Decimal FX conversion & budget summary engine
-│   │   ├── llm/            # Synchronous Gemini primary + NVIDIA NIM fallback client
+│   │   ├── llm/            # Official google-genai SDK client with backoff retries and logging
 │   │   ├── schemas/        # Pydantic v2 TripRequest and Itinerary/CostItem contracts
 │   │   ├── services/       # In-memory TTL cache for research tools
 │   │   ├── tools/          # Open-Meteo, OpenTripMap, Frankfurter, Tavily tool implementations
@@ -92,10 +92,10 @@ Configure these in `.env` / `backend/.env` (for local development) and in Render
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `GEMINI_API_KEY` | Yes | — | Google Gemini API key (OpenAI-compatible endpoint) |
-| `LLM_MODEL` | No | `gemini-3.5-flash` | Primary model identifier |
-| `FALLBACK_MODEL` | No | `nvidia/nemotron-3.5-lightning-30b-a3b` | Fallback model identifier |
-| `NVIDIA_API_KEY` | Fallback | — | NVIDIA NIM API key for automatic fallback on rate limits/errors |
+| `GEMINI_API_KEY` | Yes | — | Google Gemini API key (official `google-genai` SDK) |
+| `LLM_MODEL` | No | `gemini-3-flash-preview` | Primary Gemini model identifier |
+| `FALLBACK_MODEL` | No | `gemini-2.5-flash-lite` | Fallback Gemini model identifier for run-level restart |
+| `LLM_MAX_OUTPUT_TOKENS` | No | `8192` | Maximum output tokens per generation call |
 | `TAVILY_API_KEY` | Yes | — | Tavily web search key for live pricing quotes |
 | `OPENTRIPMAP_API_KEY` | Yes | — | OpenTripMap key for venue lookup and `xid` verification |
 | `DATABASE_URL` | Prod | SQLite local | PostgreSQL URI (Supabase Supavisor pooler URI `:6543` supported) |
@@ -107,8 +107,6 @@ Configure these in `.env` / `backend/.env` (for local development) and in Render
 | `MAX_STEPS` | No | `8` | Maximum tool/reasoning iterations per planning request |
 | `MAX_REPLANS` | No | `2` | Maximum automatic budget replanning iterations |
 | `AGENT_TIMEOUT_SECONDS` | No | `120` | Request timeout (seconds) for LLM/agent calls (also accepts `LLM_TIMEOUT_SECONDS`) |
-| `LLM_PROVIDER` | No | `gemini` | Primary LLM provider |
-| `FALLBACK_PROVIDER` | No | `nvidia` | Fallback LLM provider |
 | `VITE_API_URL` | No | `""` (relative) | Backend base URL for split-origin deploys (e.g. Render backend URL); leave unset for Vite proxy / Vercel Services |
 
 *(Open-Meteo weather and Frankfurter currency APIs require no API keys.)*
@@ -153,7 +151,7 @@ docker compose up --build
    - Copy the **Shared Pooler (Supavisor) — Transaction Mode** (`:6543`, IPv4-compatible) connection string into `DATABASE_URL`. `backend/app/config.py` automatically configures SQLAlchemy `NullPool` and `sslmode=require`.
 2. **Backend (Render via `render.yaml`)**:
    - Create a **New Blueprint** or **Web Service** on Render connected to this repository (`render.yaml` builds `./backend/Dockerfile` with Gunicorn `--worker-class gthread --workers 1 --threads 8 --timeout 300` and `/health` health check).
-   - Configure the environment variables (`GEMINI_API_KEY`, `NVIDIA_API_KEY`, `TAVILY_API_KEY`, `OPENTRIPMAP_API_KEY`, `DATABASE_URL`, `ADMIN_TOKEN`, `FRONTEND_ORIGIN`, `ALLOW_INSECURE_WEBHOOKS=false`, `MAX_STEPS=8`, `MAX_REPLANS=2`, `AGENT_TIMEOUT_SECONDS=120`).
+   - Configure the environment variables (`GEMINI_API_KEY`, `LLM_MODEL`, `FALLBACK_MODEL`, `TAVILY_API_KEY`, `OPENTRIPMAP_API_KEY`, `DATABASE_URL`, `ADMIN_TOKEN`, `FRONTEND_ORIGIN`, `ALLOW_INSECURE_WEBHOOKS=false`, `MAX_STEPS=8`, `MAX_REPLANS=2`, `AGENT_TIMEOUT_SECONDS=120`).
    - Update `FRONTEND_ORIGIN` to include your deployed frontend origin (comma-separated, e.g. `https://wanderledger.vercel.app,http://localhost:5173`), and set `VITE_API_URL=https://<your-render-service>.onrender.com` on your frontend.
 
 ### Option B: Vercel Services + Supabase

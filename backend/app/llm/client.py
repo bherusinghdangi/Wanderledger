@@ -1,195 +1,185 @@
+import logging
 import os
 import random
+import re
 import time
-from typing import Any, Dict, List, Optional
-from openai import OpenAI, RateLimitError, APIError
+from typing import Any, List, Optional
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 from ..config import Config
 
-
-def _create_openai_client(api_key: str, base_url: str) -> OpenAI:
-    """Instantiates a synchronous OpenAI client configured with the given base_url."""
-    timeout = float(
-        os.getenv("LLM_TIMEOUT_SECONDS")
-        or os.getenv("AGENT_TIMEOUT_SECONDS")
-        or getattr(Config, "AGENT_TIMEOUT_SECONDS", getattr(Config, "LLM_TIMEOUT_SECONDS", 120.0))
+logger = logging.getLogger("travel_planner.llm")
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] [travel_planner.llm] %(message)s"
     )
-    return OpenAI(
-        api_key=api_key or "missing-key",
-        base_url=base_url,
-        timeout=timeout,
-        max_retries=0,
-    )
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
 
 
-def _sanitize_messages_for_provider(messages: List[Dict[str, Any]], provider_id: str) -> List[Dict[str, Any]]:
-    """Gemini requires thought_signature/extra_content; strict providers (Groq/NVIDIA) reject extra fields."""
-    if provider_id == "gemini":
-        return messages
-
-    sanitized = []
-    for msg in messages:
-        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls"):
-            clean_msg = dict(msg)
-            clean_tcs = []
-            for tc in msg["tool_calls"]:
-                if isinstance(tc, dict):
-                    clean_tc = {
-                        "id": tc.get("id"),
-                        "type": tc.get("type", "function"),
-                        "function": {
-                            "name": tc.get("function", {}).get("name") if isinstance(tc.get("function"), dict) else getattr(tc.get("function"), "name", ""),
-                            "arguments": tc.get("function", {}).get("arguments", "{}") if isinstance(tc.get("function"), dict) else getattr(tc.get("function"), "arguments", "{}"),
-                        },
-                    }
-                    clean_tcs.append(clean_tc)
-                else:
-                    clean_tcs.append(tc)
-            clean_msg["tool_calls"] = clean_tcs
-            sanitized.append(clean_msg)
-        else:
-            sanitized.append(msg)
-    return sanitized
+def _get_client(api_key: Optional[str] = None) -> genai.Client:
+    key = api_key or os.getenv("GEMINI_API_KEY") or getattr(Config, "GEMINI_API_KEY", "")
+    timeout_seconds = float(os.getenv("AGENT_TIMEOUT_SECONDS") or getattr(Config, "AGENT_TIMEOUT_SECONDS", 120))
+    # google-genai HttpOptions timeout is configured in milliseconds
+    http_opts = types.HttpOptions(timeout=int(timeout_seconds * 1000))
+    return genai.Client(api_key=key or "missing-key", http_options=http_opts)
 
 
-def chat(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    provider: Optional[str] = None,
-) -> Any:
-    """Sends chat completion request with primary provider (Gemini OpenAI-compatible)
-    and fallback provider (Groq or NVIDIA NIM).
-    If provider is specified ('gemini', 'groq', or 'nvidia'), forces that provider.
-    On 429: exponential backoff with jitter (3 tries), then falls through to next provider.
-    Returns the OpenAI-format response including usage.
+def _extract_retry_delay(exc: Exception) -> Optional[float]:
+    """Extracts reported retry delay in seconds if present in error message or headers."""
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        headers = getattr(resp, "headers", {})
+        if "retry-after" in headers:
+            try:
+                return float(headers["retry-after"])
+            except Exception:
+                pass
+    err_str = str(exc)
+    m = re.search(r"retryDelay['\":\s]+(\d+(?:\.\d+)?)s?", err_str, re.IGNORECASE)
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            pass
+    m = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str, re.IGNORECASE)
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            pass
+    return None
+
+
+def _get_status_code(exc: Exception) -> Optional[int]:
+    """Safely extracts HTTP status code from exception."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    err_str = str(exc)
+    if "429" in err_str:
+        return 429
+    if "400" in err_str:
+        return 400
+    if "500" in err_str or "503" in err_str or "502" in err_str:
+        return 500
+    return None
+
+
+def generate_content(
+    contents: List[types.Content],
+    model: Optional[str] = None,
+    tools: Optional[List[types.Tool]] = None,
+    system_instruction: Optional[str] = None,
+    max_output_tokens: Optional[int] = None,
+    client: Optional[genai.Client] = None,
+) -> types.GenerateContentResponse:
+    """Invokes Gemini generate_content using the official google-genai SDK.
+    - 429 and 5xx get exponential backoff with jitter (3 tries), honoring any retry delay.
+    - 400 errors are not retried and are logged in full.
+    - Output length configured from max_output_tokens or LLM_MAX_OUTPUT_TOKENS (default 8192).
+    - Logs prompt tokens, output tokens, and the model for every LLM call.
     """
-    fallback_provider = (
-        os.getenv("FALLBACK_PROVIDER") or getattr(Config, "FALLBACK_PROVIDER", "nvidia")
-    ).lower().strip()
-
-    gemini_model = (
-        os.getenv("GEMINI_MODEL")
+    model_name = (
+        model
         or os.getenv("LLM_MODEL")
-        or getattr(Config, "GEMINI_MODEL", "gemini-3.8-flash")
+        or getattr(Config, "LLM_MODEL", "")
     )
-    nvidia_model = (
-        os.getenv("NVIDIA_MODEL")
-        or (os.getenv("FALLBACK_MODEL") if fallback_provider == "nvidia" else None)
-        or getattr(Config, "NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    if not model_name:
+        raise ValueError("No Gemini model specified. Set LLM_MODEL in environment or pass model.")
+
+    if client is None:
+        client = _get_client()
+
+    limit = (
+        max_output_tokens
+        if max_output_tokens is not None
+        else getattr(Config, "LLM_MAX_OUTPUT_TOKENS", 8192)
     )
-    groq_model = (
-        os.getenv("GROQ_MODEL")
-        or (os.getenv("FALLBACK_MODEL") if fallback_provider == "groq" else None)
-        or getattr(Config, "GROQ_MODEL", "llama-3.3-70b-versatile")
-    )
 
-    all_providers = [
-        {
-            "id": "gemini",
-            "name": "Gemini (Primary)",
-            "api_key": os.getenv("GEMINI_API_KEY", getattr(Config, "GEMINI_API_KEY", "")),
-            "base_url": os.getenv("GEMINI_BASE_URL", getattr(Config, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")),
-            "model": gemini_model,
-        },
-        {
-            "id": "groq",
-            "name": "Groq (Fallback)",
-            "api_key": os.getenv("GROQ_API_KEY", getattr(Config, "GROQ_API_KEY", "")),
-            "base_url": os.getenv("GROQ_BASE_URL", getattr(Config, "GROQ_BASE_URL", "https://api.groq.com/openai/v1")),
-            "model": groq_model,
-        },
-        {
-            "id": "nvidia",
-            "name": "NVIDIA NIM (Fallback)",
-            "api_key": os.getenv("NVIDIA_API_KEY", getattr(Config, "NVIDIA_API_KEY", "")),
-            "base_url": os.getenv("NVIDIA_BASE_URL", getattr(Config, "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")),
-            "model": nvidia_model,
-        },
-    ]
+    config_kwargs: dict[str, Any] = {
+        "max_output_tokens": limit,
+    }
+    if system_instruction:
+        config_kwargs["system_instruction"] = system_instruction
+    if tools:
+        config_kwargs["tools"] = tools
 
-    if provider:
-        p_name = provider.lower().strip()
-        matched = [p for p in all_providers if p_name in p["id"].lower() or p_name in p["name"].lower()]
-        if not matched:
-            raise ValueError(f"Unknown provider '{provider}'. Available: gemini, groq, nvidia")
-        providers = matched
-    else:
-        primary = [p for p in all_providers if p["id"] == "gemini"]
-        fallback = [p for p in all_providers if p["id"] == fallback_provider]
-        if not fallback:
-            fallback = [p for p in all_providers if p["id"] == "nvidia"]
-        providers = primary + fallback
+    config = types.GenerateContentConfig(**config_kwargs)
 
-    last_errors = []
+    max_tries = 3
+    for attempt in range(max_tries):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
 
-    for provider in providers:
-        client = _create_openai_client(
-            api_key=provider["api_key"],
-            base_url=provider["base_url"],
-        )
+            # Log tokens and model
+            prompt_tokens = 0
+            output_tokens = 0
+            if response.usage_metadata:
+                prompt_tokens = response.usage_metadata.prompt_token_count or 0
+                output_tokens = response.usage_metadata.candidates_token_count or 0
 
-        candidate_models = [provider["model"]]
-        if provider["id"] == "groq" and "llama-3.1-8b-instant" not in candidate_models:
-            candidate_models.append("llama-3.1-8b-instant")
+            logger.info(
+                "Gemini LLM Call | Model: %s | Prompt Tokens: %d | Output Tokens: %d",
+                model_name,
+                prompt_tokens,
+                output_tokens,
+            )
+            return response
 
-        for current_model in candidate_models:
-            call_kwargs: Dict[str, Any] = {
-                "model": current_model,
-                "messages": _sanitize_messages_for_provider(messages, provider["id"]),
-            }
-            if tools:
-                call_kwargs["tools"] = tools
-            reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
-            if reasoning_effort and provider["id"] == "gemini":
-                call_kwargs["reasoning_effort"] = reasoning_effort
+        except Exception as exc:
+            code = _get_status_code(exc)
 
-            # Try calling with retries on transient 429
-            rate_limit_tries = 3
-            model_succeeded = False
-            for attempt in range(rate_limit_tries):
-                try:
-                    response = client.chat.completions.create(**call_kwargs)
-                    return response
-                except RateLimitError as rle:
-                    err_msg = str(rle).lower()
-                    # If daily free tier quota is exhausted, fail over to alternate Gemini models
-                    if "resource_exhausted" in err_msg or "daily" in err_msg or "quota" in err_msg:
-                        last_errors.append(f"{provider['name']} ({current_model}) Quota Exhausted: {rle}")
-                        if provider["id"] == "gemini":
-                            for alt in ("gemini-2.5-flash", "gemini-1.5-flash"):
-                                if alt not in candidate_models:
-                                    candidate_models.append(alt)
-                        break
-                    if attempt < rate_limit_tries - 1:
-                        backoff = (2 ** attempt) * 0.5 + random.uniform(0.1, 0.4)
-                        time.sleep(backoff)
-                        continue
+            # 400 errors are NOT retried and are logged in full
+            if code == 400:
+                logger.error(
+                    "Gemini 400 Client Error on model %s (not retried): %s",
+                    model_name,
+                    exc,
+                    exc_info=True,
+                )
+                raise exc
+
+            # 429 and 5xx are retried with exponential backoff and jitter
+            if code == 429 or (code is not None and code >= 500) or isinstance(exc, APIError):
+                if attempt < max_tries - 1:
+                    delay = _extract_retry_delay(exc)
+                    if delay is not None and 0 < delay <= 30:
+                        sleep_time = delay + random.uniform(0.1, 0.5)
                     else:
-                        last_errors.append(f"{provider['name']} ({current_model}) 429 RateLimit: {rle}")
-                        break
-                except APIError as apie:
-                    # Model not found / access error -> discover active models or switch to recommended Gemini model
-                    err_text = str(apie).lower()
-                    if getattr(apie, "code", None) == "model_not_found" or getattr(apie, "status_code", None) == 404 or "404" in err_text or "does not exist" in err_text or "no longer available" in err_text:
-                        last_errors.append(f"{provider['name']} ({current_model}) 404: {apie}")
-                        if provider["id"] == "gemini" and current_model != "gemini-3.8-flash":
-                            if "gemini-3.8-flash" not in candidate_models:
-                                candidate_models.append("gemini-3.8-flash")
-                        elif provider["id"] == "groq":
-                            try:
-                                active_models = [
-                                    m.id for m in client.models.list().data
-                                    if "whisper" not in m.id.lower() and "guard" not in m.id.lower() and "orpheus" not in m.id.lower() and "allam" not in m.id.lower()
-                                ]
-                                for am in active_models:
-                                    if am not in candidate_models:
-                                        candidate_models.append(am)
-                            except Exception:
-                                pass
-                        break
-                    last_errors.append(f"{provider['name']} ({current_model}) failed: {apie}")
-                    break
-                except Exception as exc:
-                    last_errors.append(f"{provider['name']} ({current_model}) failed: {exc}")
-                    break
+                        sleep_time = (2 ** attempt) * 0.5 + random.uniform(0.1, 0.5)
 
-    raise RuntimeError(f"All LLM providers failed. Errors: {'; '.join(last_errors)}")
+                    logger.warning(
+                        "Gemini %s on model %s (attempt %d/%d). Retrying in %.2fs. Error: %s",
+                        code,
+                        model_name,
+                        attempt + 1,
+                        max_tries,
+                        sleep_time,
+                        exc,
+                    )
+                    time.sleep(sleep_time)
+                    continue
+                else:
+                    logger.error(
+                        "Gemini retries exhausted for model %s after %d attempts. Error: %s",
+                        model_name,
+                        max_tries,
+                        exc,
+                    )
+                    raise exc
+
+            # Any other exception: log and raise
+            logger.error("Gemini unexpected error on model %s: %s", model_name, exc, exc_info=True)
+            raise exc
+
+
+# Alias for backward compatibility if needed
+chat = generate_content
