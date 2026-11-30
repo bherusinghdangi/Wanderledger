@@ -26,9 +26,9 @@ services:
       - key: OPENTRIPMAP_API_KEY
         sync: false
       - key: LLM_MODEL
-        sync: false
+        value: gemini-3-flash-preview
       - key: FALLBACK_MODEL
-        sync: false
+        value: gemini-2.5-flash-lite
       - key: LLM_MAX_OUTPUT_TOKENS
         value: "8192"
       - key: AGENT_TIMEOUT_SECONDS

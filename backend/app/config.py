@@ -34,6 +34,17 @@ def _build_engine_options(database_url: str) -> dict:
     return opts
 
 
+def _resolve_model(env_var: str, default: str) -> str:
+    raw = os.getenv(env_var, "").strip()
+    if not raw or raw in ("gemini-2.5-flash", "models/gemini-2.5-flash"):
+        return default
+    raw_lower = raw.lower()
+    for legacy in ("llama", "groq", "qwen", "openai", "gpt"):
+        if legacy in raw_lower:
+            return default
+    return raw
+
+
 class Config:
     """Configuration loaded from environment variables."""
 
@@ -64,8 +75,8 @@ class Config:
 
     # Gemini Configuration (Official google-genai SDK)
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-    LLM_MODEL = os.getenv("LLM_MODEL", "")
-    FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
+    LLM_MODEL = _resolve_model("LLM_MODEL", "gemini-3-flash-preview")
+    FALLBACK_MODEL = _resolve_model("FALLBACK_MODEL", "gemini-2.5-flash-lite")
     LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192"))
 
     AGENT_TIMEOUT_SECONDS = float(
