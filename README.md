@@ -92,10 +92,14 @@ Configure these in `.env` / `backend/.env` (for local development) and in Render
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
+| `LLM_CHAIN` | No | `groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b,gemini:gemini-3-flash-preview` | Comma-separated prioritized chain of `provider:model` entries |
+| `GROQ_API_KEY` | Yes | — | Groq Cloud API key for ultra-fast LPU inference |
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (official `google-genai` SDK) |
-| `LLM_MODEL` | No | `gemini-3-flash-preview` | Primary Gemini model identifier |
-| `FALLBACK_MODEL` | No | `gemini-2.5-flash-lite` | Fallback Gemini model identifier for run-level restart |
-| `LLM_MAX_OUTPUT_TOKENS` | No | `8192` | Maximum output tokens per generation call |
+| `LLM_MAX_OUTPUT_TOKENS` | No | `2500` | Maximum output tokens per generation call |
+| `GROQ_MAX_INPUT_TOKENS` | No | `4000` | Maximum token budget for compact fact pack payload |
+| `GROQ_TPM_LIMIT` | No | `8000` | Groq free-tier tokens-per-minute threshold for sliding window governor |
+| `MAX_LLM_CALLS` | No | `3` | Maximum LLM calls per planning run (synthesis + repair/revision) |
+| `SEARCH_CAP_BASE` | No | `5` | Maximum price search queries executed during initial research |
 | `TAVILY_API_KEY` | Yes | — | Tavily web search key for live pricing quotes |
 | `OPENTRIPMAP_API_KEY` | Yes | — | OpenTripMap key for venue lookup and `xid` verification |
 | `DATABASE_URL` | Prod | SQLite local | PostgreSQL URI (Supabase Supavisor pooler URI `:6543` supported) |

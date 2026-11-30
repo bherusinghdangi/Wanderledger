@@ -5,6 +5,7 @@ from typing import Any, Dict, Generator
 import uuid
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from pydantic import ValidationError
+from google.genai import types
 
 from ..agent.orchestrator import run_agent
 from ..agent.prompts import build_system_prompt, build_user_prompt
@@ -64,6 +65,9 @@ def _serialize_final_payload(ev_data: Dict[str, Any], trip_id: str) -> Dict[str,
     if verdict is not None:
         out["verdict"] = verdict_dict
     out["over_budget"] = bool(ev_data.get("over_budget", False))
+    if "served_by" in ev_data:
+        out["served_by"] = _clean_json(ev_data["served_by"])
+        itin_dict["served_by"] = out["served_by"]
     return out
 
 
@@ -116,7 +120,7 @@ def create_plan():
 
     trip_id = str(uuid.uuid4())
     app = current_app._get_current_object()
-    llm_chat_fn = current_app.config.get("LLM_CHAT_FN", chat)
+    llm_chat_fn = current_app.config.get("LLM_CHAT_FN", None)
 
     def sse_generator() -> Generator[str, None, None]:
         # Explicit app context guarantees database access inside the streaming thread
@@ -135,26 +139,24 @@ def create_plan():
             current_tool_name = None
             last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
-            def tracking_chat(contents, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
-                resp = llm_chat_fn(
-                    contents=contents,
-                    model=model,
-                    tools=tools,
-                    system_instruction=system_instruction,
-                    max_output_tokens=max_output_tokens,
-                    **kwargs,
-                )
-                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
-                    last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
-                    last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
-                elif hasattr(resp, "usage") and resp.usage:
-                    last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
-                    last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
-                return resp
+            agent_chat = None
+            if llm_chat_fn is not None:
+                def tracking_chat(contents=None, *args, **kwargs):
+                    if contents is None and "prompt" in kwargs:
+                        contents = [types.Content(role="user", parts=[types.Part.from_text(text=kwargs["prompt"])])]
+                    resp = llm_chat_fn(contents=contents, *args, **kwargs)
+                    if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+                        last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
+                        last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
+                    elif hasattr(resp, "usage") and resp.usage:
+                        last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
+                        last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
+                    return resp
+                agent_chat = tracking_chat
 
             try:
                 yield ": connected\n\n"
-                for event in run_agent(trip_req, llm_chat=tracking_chat):
+                for event in run_agent(trip_req, llm_chat=agent_chat):
                     ev_type = event.get("type", "message")
                     ev_data = dict(event.get("data", {}))
 
@@ -281,7 +283,7 @@ def chat_edit():
     initial_ctx = _build_initial_context(trip, messages)
 
     app = current_app._get_current_object()
-    llm_chat_fn = current_app.config.get("LLM_CHAT_FN", chat)
+    llm_chat_fn = current_app.config.get("LLM_CHAT_FN", None)
 
     def sse_chat_generator() -> Generator[str, None, None]:
         with app.app_context():
@@ -295,28 +297,26 @@ def chat_edit():
             current_tool_name = None
             last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
-            def tracking_chat(contents, model=None, tools=None, system_instruction=None, max_output_tokens=None, **kwargs):
-                resp = llm_chat_fn(
-                    contents=contents,
-                    model=model,
-                    tools=tools,
-                    system_instruction=system_instruction,
-                    max_output_tokens=max_output_tokens,
-                    **kwargs,
-                )
-                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
-                    last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
-                    last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
-                elif hasattr(resp, "usage") and resp.usage:
-                    last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
-                    last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
-                return resp
+            agent_chat = None
+            if llm_chat_fn is not None:
+                def tracking_chat(contents=None, *args, **kwargs):
+                    if contents is None and "prompt" in kwargs:
+                        contents = [types.Content(role="user", parts=[types.Part.from_text(text=kwargs["prompt"])])]
+                    resp = llm_chat_fn(contents=contents, *args, **kwargs)
+                    if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+                        last_usage["prompt_tokens"] = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
+                        last_usage["completion_tokens"] = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
+                    elif hasattr(resp, "usage") and resp.usage:
+                        last_usage["prompt_tokens"] = getattr(resp.usage, "prompt_tokens", 0) or 0
+                        last_usage["completion_tokens"] = getattr(resp.usage, "completion_tokens", 0) or 0
+                    return resp
+                agent_chat = tracking_chat
 
             try:
                 yield ": connected\n\n"
                 for event in run_agent(
                     trip_req,
-                    llm_chat=tracking_chat,
+                    llm_chat=agent_chat,
                     initial_messages=messages,
                     run_context=initial_ctx,
                 ):

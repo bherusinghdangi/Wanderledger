@@ -1,0 +1,148 @@
+openapi: 3.0.3
+info:
+  title: WanderLedger API
+  description: Evidence-backed travel itinerary and budget planning engine with short-pipeline LLM synthesis.
+  version: 1.0.0
+servers:
+  - url: http://localhost:5000
+    description: Local development backend
+  - url: https://wanderledger.onrender.com
+    description: Production backend
+paths:
+  /:
+    get:
+      summary: Service metadata
+      responses:
+        '200':
+          description: API discovery information
+  /health:
+    get:
+      summary: Service health check
+      responses:
+        '200':
+          description: OK
+  /api/plan:
+    post:
+      summary: Validate trip request and stream SSE planning events
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TripRequest'
+      responses:
+        '200':
+          description: SSE event stream (`tool_start`, `tool_end`, `replan`, `final`, `error`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Validation failure
+        '429':
+          description: Rate limit exceeded (5 requests per minute)
+  /api/plan/{id}:
+    get:
+      summary: Retrieve persisted trip by UUID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Persisted trip record with itinerary, budget summary, and telemetry logs
+        '404':
+          description: Trip not found
+  /api/chat:
+    post:
+      summary: Chat refinement for an existing stored trip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - trip_id
+                - message
+              properties:
+                trip_id:
+                  type: string
+                  format: uuid
+                message:
+                  type: string
+      responses:
+        '200':
+          description: SSE event stream of updated itinerary
+components:
+  schemas:
+    TripRequest:
+      type: object
+      required:
+        - origin
+        - destination
+        - start_date
+        - end_date
+        - budget
+        - currency
+        - travelers
+      properties:
+        origin:
+          type: string
+          example: "Bengaluru"
+        destination:
+          type: string
+          example: "Paris"
+        start_date:
+          type: string
+          format: date
+          example: "2026-12-14"
+        end_date:
+          type: string
+          format: date
+          example: "2026-12-16"
+        budget:
+          type: number
+          example: 2000.00
+        currency:
+          type: string
+          example: "USD"
+        travelers:
+          type: integer
+          minimum: 1
+          example: 1
+        interests:
+          type: array
+          items:
+            type: string
+          example: ["museums", "landmarks"]
+        style:
+          type: string
+          enum: [budget, mid, luxury]
+          default: budget
+    ServedBy:
+      type: object
+      properties:
+        provider:
+          type: string
+          example: "groq"
+        model:
+          type: string
+          example: "openai/gpt-oss-120b"
+        failover:
+          type: boolean
+          example: false
+        calls:
+          type: array
+          items:
+            type: object
+            properties:
+              model:
+                type: string
+              tokens:
+                type: integer
+              seconds:
+                type: number

@@ -37,7 +37,8 @@ SUBMIT_ITINERARY_SCHEMA: Dict[str, Any] = {
                             },
                             "activities": {
                                 "type": "array",
-                                "description": "Activities planned for this day",
+                                "description": "Activities planned for this day (at most 3 per day)",
+                                "maxItems": 3,
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -48,18 +49,19 @@ SUBMIT_ITINERARY_SCHEMA: Dict[str, Any] = {
                                         },
                                         "name": {
                                             "type": "string",
-                                            "description": "Activity name matching place found",
+                                            "maxLength": 100,
+                                            "description": "Activity name matching place found (under 50 chars)",
                                         },
                                         "xid": {
-                                            "type": "string",
+                                            "type": ["string", "null"],
                                             "description": "OpenTripMap xid returned by search_places",
                                         },
                                         "lat": {
-                                            "type": "number",
+                                            "type": ["number", "null"],
                                             "description": "Latitude coordinate from search_places",
                                         },
                                         "lon": {
-                                            "type": "number",
+                                            "type": ["number", "null"],
                                             "description": "Longitude coordinate from search_places",
                                         },
                                     },
@@ -68,13 +70,15 @@ SUBMIT_ITINERARY_SCHEMA: Dict[str, Any] = {
                             },
                             "items": {
                                 "type": "array",
-                                "description": "Itemized costs for this day",
+                                "description": "Itemized costs for this day (at most 4 per day)",
+                                "maxItems": 4,
                                 "items": {
                                     "type": "object",
                                     "properties": {
                                         "name": {
                                             "type": "string",
-                                            "description": "Item or service name",
+                                            "maxLength": 100,
+                                            "description": "Item or service name (under 50 chars)",
                                         },
                                         "category": {
                                             "type": "string",
@@ -113,35 +117,44 @@ SUBMIT_ITINERARY_SCHEMA: Dict[str, Any] = {
                                             "enum": ["web", "llm_estimate"],
                                             "description": "Price source: 'web' or 'llm_estimate'",
                                         },
+                                        "source_id": {
+                                            "type": ["string", "null"],
+                                            "description": "ID of cited price result from fact pack (e.g. 'r1', 'r2')",
+                                        },
                                         "price_basis": {
-                                            "type": "string",
+                                            "type": ["string", "null"],
                                             "enum": [
                                                 "specific_dates",
                                                 "lowest_any_date",
                                                 "typical",
                                                 "unknown",
+                                                None,
                                             ],
                                             "description": "Basis of the quote: 'specific_dates' (only if quote mentions a date in trip date range and no indicative words like 'from' or 'typical'), 'lowest_any_date', 'typical', or 'unknown'",
                                         },
                                         "trip_type": {
-                                            "type": "string",
-                                            "enum": ["round_trip", "one_way", "unknown"],
+                                            "type": ["string", "null"],
+                                            "enum": ["round_trip", "one_way", "unknown", None],
                                             "description": "Flight trip type ('round_trip', 'one_way', 'unknown'), flights only",
                                         },
                                         "evidence": {
-                                            "type": "object",
+                                            "type": ["object", "null"],
                                             "description": "Citation evidence (required if source='web')",
                                             "properties": {
+                                                "source_id": {
+                                                    "type": ["string", "null"],
+                                                    "description": "ID of cited price result from fact pack (e.g. 'r1', 'r2')",
+                                                },
                                                 "url": {
-                                                    "type": "string",
+                                                    "type": ["string", "null"],
                                                     "description": "Exact URL from search_prices result",
                                                 },
                                                 "quote": {
-                                                    "type": "string",
-                                                    "description": "Exact text quote containing price digits from search_prices content",
+                                                    "type": ["string", "null"],
+                                                    "maxLength": 150,
+                                                    "description": "Exact text quote containing price digits (under 120 chars)",
                                                 },
                                             },
-                                            "required": ["url", "quote"],
                                         },
                                     },
                                     "required": [
@@ -311,6 +324,31 @@ def dispatch(name: str, args: Dict[str, Any]) -> Any:
         return {"error": str(exc)}
 
 
+def _clean_schema_for_gemini(schema: Any) -> Any:
+    """Recursively converts OpenAPI/JSON-schema types into valid google.genai Schema types (e.g. ['number', 'null'] -> type='NUMBER', nullable=True)."""
+    if isinstance(schema, dict):
+        new_s: Dict[str, Any] = {}
+        for k, v in schema.items():
+            if k == "type" and isinstance(v, list):
+                types_list = [t.lower() for t in v]
+                nullable = "null" in types_list
+                main_types = [t for t in types_list if t != "null"]
+                main_t = main_types[0] if main_types else "string"
+                new_s["type"] = main_t.upper()
+                if nullable:
+                    new_s["nullable"] = True
+            elif k == "type" and isinstance(v, str):
+                new_s["type"] = v.upper()
+            elif k == "enum" and isinstance(v, list):
+                new_s["enum"] = [str(x) for x in v if x is not None]
+            else:
+                new_s[k] = _clean_schema_for_gemini(v)
+        return new_s
+    elif isinstance(schema, list):
+        return [_clean_schema_for_gemini(item) for item in schema]
+    return schema
+
+
 def get_gemini_tools() -> List[types.Tool]:
     """Converts TOOL_SCHEMAS into a list of google.genai types.Tool for Gemini function calling."""
     declarations = []
@@ -320,7 +358,23 @@ def get_gemini_tools() -> List[types.Tool]:
             types.FunctionDeclaration(
                 name=fn["name"],
                 description=fn.get("description", ""),
-                parameters=fn.get("parameters"),
+                parameters=_clean_schema_for_gemini(fn.get("parameters")),
             )
         )
     return [types.Tool(function_declarations=declarations)]
+
+
+def get_groq_submit_tool() -> List[Dict[str, Any]]:
+    """Returns the submit_itinerary tool schema formatted for Groq / OpenAI."""
+    return [SUBMIT_ITINERARY_SCHEMA]
+
+
+def get_gemini_submit_tool() -> List[types.Tool]:
+    """Returns the submit_itinerary tool schema formatted as a google.genai Tool."""
+    fn = SUBMIT_ITINERARY_SCHEMA["function"]
+    decl = types.FunctionDeclaration(
+        name=fn["name"],
+        description=fn.get("description", ""),
+        parameters=_clean_schema_for_gemini(fn.get("parameters")),
+    )
+    return [types.Tool(function_declarations=[decl])]

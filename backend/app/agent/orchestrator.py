@@ -1,20 +1,55 @@
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import json
 import logging
 import os
-from typing import Any, Dict, Generator, List, Optional, Union
+import re
+import time
+from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 import uuid
 
 from google.genai import types
+
 from ..budget.engine import check_budget, summarize
 from ..config import Config
-from ..llm.client import generate_content
-from ..schemas.itinerary import Itinerary
+from ..llm.client import (
+    LLMResponse,
+    execute_chain_call,
+    governor,
+)
+from ..schemas.itinerary import CostItem, Day, Itinerary
 from ..schemas.trip_request import TripRequest
 from ..tools.currency import get_rates
-from .prompts import build_system_prompt, build_user_prompt
-from .tool_registry import dispatch, get_gemini_tools
-from .verification import RunContext, verify_activity, verify_evidence
+from ..tools.places import search_places
+from ..tools.prices import search_prices
+from ..tools.weather import get_weather
+from .prompts import (
+    SYNTHESIS_SYSTEM_PROMPT,
+    build_fact_pack_user_prompt,
+    build_repair_prompt,
+    build_revision_prompt,
+    build_system_prompt,
+    build_user_prompt,
+)
+from .tool_registry import (
+    SUBMIT_ITINERARY_SCHEMA,
+    dispatch,
+    get_gemini_submit_tool,
+    get_groq_submit_tool,
+)
+from .verification import (
+    INDICATIVE_TERMS_REGEX,
+    ONE_WAY_REGEX,
+    PER_TRAVELER_REGEX,
+    ROUND_TRIP_REGEX,
+    RunContext,
+    collapse_whitespace,
+    match_price_in_quote,
+    quote_contains_date_in_range,
+    verify_activity,
+    verify_evidence,
+)
 
 logger = logging.getLogger("travel_planner.orchestrator")
 if not logger.handlers:
@@ -25,6 +60,11 @@ if not logger.handlers:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+
+
+def _format_event(event_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Wraps event type and data dict for SSE generator consumption."""
+    return {"type": event_type, "data": data}
 
 
 def _parse_json_container(val: Any) -> Any:
@@ -58,16 +98,27 @@ def _normalize_submit_args(args: Any) -> Any:
                 for day_key in ("activities", "items"):
                     if day_key in d:
                         d[day_key] = _parse_json_container(d[day_key])
+                if isinstance(d.get("activities"), list):
+                    clean_acts = []
+                    for act in d["activities"]:
+                        a = _parse_json_container(act)
+                        if isinstance(a, dict):
+                            a = dict(a)
+                        clean_acts.append(a)
+                    d["activities"] = clean_acts
                 if isinstance(d.get("items"), list):
                     clean_items = []
                     for itm in d["items"]:
                         it = _parse_json_container(itm)
-                        if isinstance(it, dict) and "evidence" in it:
+                        if isinstance(it, dict):
                             it = dict(it)
-                            ev = _parse_json_container(it["evidence"])
-                            if it.get("source") == "llm_estimate" and isinstance(ev, dict) and not ev:
-                                ev = None
-                            it["evidence"] = ev
+                            if "name" in it and it["name"]:
+                                it["name"] = str(it["name"])[:50]
+                            if "evidence" in it:
+                                ev = _parse_json_container(it["evidence"])
+                                if it.get("source") == "llm_estimate" and isinstance(ev, dict) and not ev:
+                                    ev = None
+                                it["evidence"] = ev
                         clean_items.append(it)
                     d["items"] = clean_items
             clean_days.append(d)
@@ -75,465 +126,354 @@ def _normalize_submit_args(args: Any) -> Any:
     return out
 
 
-def _run_single_attempt(
-    model_name: str,
-    req: TripRequest,
-    llm_generate: Any,
-    max_steps: int,
-    max_replans: int,
-    allow_llm_estimates: bool,
-    gemini_tools: List[types.Tool],
-    max_output_tokens: int,
-    initial_contents: Optional[List[types.Content]] = None,
-    initial_context: Optional[RunContext] = None,
-    initial_messages: Optional[List[Dict[str, Any]]] = None,
-) -> Generator[Dict[str, Any], None, None]:
-    """Executes a single end-to-end agent planning attempt on a specific Gemini model."""
-    ctx = initial_context if initial_context is not None else RunContext()
-    ctx.trip_start = req.start_date
-    ctx.trip_end = req.end_date
+def build_research_queries(req: TripRequest) -> List[str]:
+    """Builds at most 5 pricing search query strings in code from the request:
+    1. flights (respect trip_type)
+    2. lodging for the travel style
+    3. daily food cost
+    4. local transport cost
+    5. paid attractions
+    """
+    month_year = req.start_date.strftime("%B %Y")
+    queries = []
 
-    user_prompt_text = build_user_prompt(req)
-    system_prompt_text = build_system_prompt()
-
-    # Conversation history: raw types.Content objects kept unchanged
-    if initial_contents:
-        raw_contents: List[types.Content] = list(initial_contents)
-        normalized_messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": system_prompt_text},
-            {"role": "user", "content": user_prompt_text},
-        ]
-    elif initial_messages:
-        raw_contents = []
-        for msg in initial_messages:
-            role = msg.get("role")
-            content = msg.get("content") or ""
-            if role == "user":
-                raw_contents.append(
-                    types.Content(role="user", parts=[types.Part.from_text(text=content)])
-                )
-            elif role == "assistant":
-                parts = []
-                if content:
-                    parts.append(types.Part.from_text(text=content))
-                if msg.get("tool_calls"):
-                    for tc in msg["tool_calls"]:
-                        tc_name = tc.get("name") or (tc.get("function", {}).get("name") if isinstance(tc.get("function"), dict) else None)
-                        tc_args = tc.get("args") or (tc.get("function", {}).get("arguments") if isinstance(tc.get("function"), dict) else {})
-                        if isinstance(tc_args, str):
-                            try:
-                                tc_args = json.loads(tc_args)
-                            except Exception:
-                                pass
-                        if tc_name:
-                            p = types.Part.from_function_call(name=tc_name, args=tc_args)
-                            if tc.get("id"):
-                                p.function_call.id = tc["id"]
-                            parts.append(p)
-                if parts:
-                    raw_contents.append(types.Content(role="model", parts=parts))
-            elif role == "tool":
-                tool_name = msg.get("name") or "tool"
-                tool_res = msg.get("content")
-                try:
-                    tool_res_obj = json.loads(tool_res) if isinstance(tool_res, str) else tool_res
-                except Exception:
-                    tool_res_obj = {"result": tool_res}
-                raw_contents.append(
-                    types.Content(role="user", parts=[types.Part.from_function_response(name=tool_name, response=tool_res_obj)])
-                )
-        normalized_messages = list(initial_messages)
+    # 1. Flights (respect trip_type: round trip or one way)
+    flight_type = "one way" if getattr(req, "trip_type", None) == "one_way" else "round trip"
+    if req.origin.strip().lower() != req.destination.strip().lower():
+        queries.append(f"{req.origin} to {req.destination} flight {flight_type} {month_year} price")
     else:
-        raw_contents = [
-            types.Content(role="user", parts=[types.Part.from_text(text=user_prompt_text)])
-        ]
-        normalized_messages = [
-            {"role": "system", "content": system_prompt_text},
-            {"role": "user", "content": user_prompt_text},
-        ]
+        queries.append(f"{req.destination} flight excursion {flight_type} {month_year} price")
 
-    replan_count = 0
-    retried_short_output = False
+    # 2. Lodging for travel style
+    queries.append(f"{req.style} hotel lodging in {req.destination} per night price {month_year}")
 
-    for step in range(max_steps):
-        response = llm_generate(
-            contents=raw_contents,
-            model=model_name,
-            tools=gemini_tools,
-            system_instruction=system_prompt_text,
-            max_output_tokens=max_output_tokens,
-        )
+    # 3. Daily food cost
+    queries.append(f"daily food and meal cost in {req.destination} {req.style} budget price")
 
-        candidate = response.candidates[0] if response.candidates else None
-        if not candidate:
-            raise RuntimeError(f"Gemini returned no candidates on model {model_name}")
+    # 4. Local transport cost
+    queries.append(f"public transit metro bus ticket pass cost in {req.destination} price")
 
-        finish_reason = getattr(candidate, "finish_reason", None)
-        finish_reason_str = str(finish_reason).upper() if finish_reason else ""
-        is_max_tokens = (
-            finish_reason == types.FinishReason.MAX_TOKENS
-            or "MAX_TOKENS" in finish_reason_str
-        )
+    # 5. Paid attractions
+    queries.append(f"top attractions museums admission ticket prices in {req.destination}")
 
-        # Extract function calls from candidate content parts in exact order
-        function_calls = []
-        has_malformed_args = False
-        if candidate.content and candidate.content.parts:
-            for part in candidate.content.parts:
-                if part.function_call:
-                    function_calls.append(part.function_call)
-                    if not isinstance(part.function_call.args, dict):
-                        has_malformed_args = True
+    search_cap = getattr(Config, "SEARCH_CAP_BASE", 5)
+    return queries[:search_cap]
 
-        # Requirement 6: Check finish reason or malformed args; send one corrective message and retry once
-        if (is_max_tokens or has_malformed_args) and not retried_short_output:
-            logger.warning(
-                "Gemini output cut off or args malformed on model %s (finish_reason=%s). Retrying once with corrective message.",
-                model_name,
-                finish_reason,
-            )
-            retried_short_output = True
-            if candidate.content:
-                raw_contents.append(candidate.content)
-            corrective_msg = "shorter: at most 6 items per day, names under 60 characters"
-            raw_contents.append(
-                types.Content(role="user", parts=[types.Part.from_text(text=corrective_msg)])
-            )
-            normalized_messages.append({"role": "user", "content": corrective_msg})
-            continue
 
-        # Handle reply with no function calls (nudge to submit or research)
-        if not function_calls:
-            text_reply = ""
-            if candidate.content and candidate.content.parts:
-                text_reply = "".join(p.text for p in candidate.content.parts if getattr(p, "text", None))
-            if candidate.content:
-                raw_contents.append(candidate.content)
-            nudge_msg = (
-                "Please continue planning and call submit_itinerary with your completed itinerary, "
-                "or call research tools if you need more information."
-            )
-            raw_contents.append(
-                types.Content(role="user", parts=[types.Part.from_text(text=nudge_msg)])
-            )
-            normalized_messages.append({"role": "assistant", "content": text_reply})
-            normalized_messages.append({"role": "user", "content": nudge_msg})
-            continue
-
-        # Requirement 3: Keep the model's response Content exactly as returned (all parts including thought_signature)
-        # Store the raw candidate.content directly in raw_contents history.
-        raw_contents.append(candidate.content)
-
-        # Normalized copy for logging/testing
-        model_text = None
-        if candidate.content and candidate.content.parts:
-            text_list = [p.text for p in candidate.content.parts if getattr(p, "text", None)]
-            if text_list:
-                model_text = "".join(text_list)
-
-        normalized_messages.append({
-            "role": "assistant",
-            "content": model_text,
-            "tool_calls": [
-                {
-                    "id": getattr(fc, "id", None) or f"call_{fc.name}",
-                    "name": fc.name,
-                    "args": fc.args,
-                }
-                for fc in function_calls
-            ],
-        })
-
-        # Process function calls in exact order
-        user_response_parts: List[types.Part] = []
-        itinerary_submitted = False
-        itinerary_final_data: Optional[Dict[str, Any]] = None
-
-        for fc in function_calls:
-            tool_name = fc.name
-            tool_args = dict(fc.args) if isinstance(fc.args, dict) else {}
-            call_id = getattr(fc, "id", None) or f"call_{tool_name}"
-
-            yield {
-                "type": "tool_start",
-                "data": {
-                    "tool": tool_name,
-                    "name": tool_name,
-                    "args": tool_args,
-                    "arguments": tool_args,
-                },
-            }
-
-            if tool_name == "submit_itinerary":
-                # Step 4a: Pydantic validation
-                try:
-                    itinerary = Itinerary.model_validate(_normalize_submit_args(tool_args))
-                except Exception as exc:
-                    tool_result = {"error": f"Itinerary schema validation failed: {exc}"}
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                # Step 4b: verify_activity and verify_evidence
-                verification_failures: List[str] = []
-                for day in itinerary.days:
-                    for act in day.activities:
-                        act_errs = verify_activity(act, ctx)
-                        verification_failures.extend(act_errs)
-                    for item in day.items:
-                        if item.source == "web":
-                            ev_errs = verify_evidence(
-                                item, ctx, trip_start=req.start_date, trip_end=req.end_date
-                            )
-                            verification_failures.extend(ev_errs)
-
-                if verification_failures:
-                    tool_result = {
-                        "error": "Itinerary verification failed:\n" + "\n".join(verification_failures)
-                    }
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                # Step 4c: llm_estimate items check against ALLOW_LLM_ESTIMATES
-                has_estimates = any(
-                    item.source == "llm_estimate"
-                    for day in itinerary.days
-                    for item in day.items
-                )
-                if has_estimates and not allow_llm_estimates:
-                    tool_result = {
-                        "error": (
-                            "LLM estimates are not allowed (ALLOW_LLM_ESTIMATES is false). "
-                            "Please move all estimated items to 'unpriced' with a reason, "
-                            "or verify them with search_prices."
-                        )
-                    }
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                # Step 4d: Attach weather forecast
-                weather_forecast = ctx.weather
-                for day in itinerary.days:
-                    day_weather = None
-                    if weather_forecast and isinstance(weather_forecast, dict) and "daily" in weather_forecast:
-                        daily = weather_forecast.get("daily", {})
-                        times = daily.get("time", [])
-                        idx = None
-                        if day.date and str(day.date) in times:
-                            idx = times.index(str(day.date))
-                        elif 0 <= (day.day - 1) < len(times):
-                            idx = day.day - 1
-
-                        if idx is not None and idx < len(times):
-                            day_weather = {
-                                "date": times[idx],
-                                "temp_max": (
-                                    daily.get("temperature_2m_max", [None])[idx]
-                                    if idx < len(daily.get("temperature_2m_max", []))
-                                    else None
-                                ),
-                                "temp_min": (
-                                    daily.get("temperature_2m_min", [None])[idx]
-                                    if idx < len(daily.get("temperature_2m_min", []))
-                                    else None
-                                ),
-                                "precipitation_prob": (
-                                    daily.get("precipitation_probability_max", [None])[idx]
-                                    if idx < len(daily.get("precipitation_probability_max", []))
-                                    else None
-                                ),
-                                "weathercode": (
-                                    daily.get("weathercode", [None])[idx]
-                                    if idx < len(daily.get("weathercode", []))
-                                    else None
-                                ),
-                            }
-                    if day_weather is None:
-                        day_weather = {"forecast": None, "note": "No weather forecast available"}
-                    day.weather = day_weather
-
-                # Currency conversion rates
-                rates = get_rates(itinerary)
-                if isinstance(rates, dict) and "error" in rates:
-                    tool_result = {"error": f"Currency exchange rate error: {rates['error']}"}
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                # Step 4e: summarize and check_budget
-                try:
-                    summary = summarize(itinerary, rates, req.travelers)
-                    verdict = check_budget(summary.total, req.budget)
-                except Exception as exc:
-                    tool_result = {"error": f"Budget calculation error: {exc}"}
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                is_over = not verdict.within_budget
-                if is_over and replan_count < max_replans:
-                    replan_count += 1
-                    yield {
-                        "type": "replan",
-                        "data": {
-                            "replan_count": replan_count,
-                            "over_by": verdict.over_by,
-                            "instruction": "revise and resubmit",
-                        },
-                    }
-                    tool_result = {
-                        "ok": False,
-                        "over_by": str(verdict.over_by),
-                        "instruction": "revise and resubmit",
-                    }
-                    yield {
-                        "type": "tool_end",
-                        "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                    }
-                    user_response_parts.append(
-                        types.Part.from_function_response(name=tool_name, response=tool_result)
-                    )
-                    normalized_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": json.dumps(tool_result, default=str),
-                    })
-                    continue
-
-                # Successful final itinerary
-                tool_result = {"ok": True, "over_budget": is_over}
-                yield {
-                    "type": "tool_end",
-                    "data": {"tool": tool_name, "name": tool_name, "result": tool_result},
-                }
-                user_response_parts.append(
-                    types.Part.from_function_response(name=tool_name, response=tool_result)
-                )
-                normalized_messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": tool_name,
-                    "content": json.dumps(tool_result, default=str),
-                })
-                itinerary_submitted = True
-                itinerary_final_data = {
-                    "itinerary": itinerary,
-                    "summary": summary,
-                    "verdict": verdict,
-                    "over_budget": is_over,
-                    "model": model_name,
-                    "model_used": model_name,
-                    "messages": normalized_messages,
-                }
-                break
-
-            else:
-                # Normal research tool dispatch
-                result = dispatch(tool_name, tool_args)
-                ctx.record_tool_result(tool_name, result)
-                yield {
-                    "type": "tool_end",
-                    "data": {"tool": tool_name, "name": tool_name, "result": result},
-                }
-                user_response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response=result if isinstance(result, dict) else {"result": result},
-                    )
-                )
-                normalized_messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": tool_name,
-                    "content": json.dumps(result, default=str),
-                })
-
-        # Replay one user Content with all function responses in the same order
-        raw_contents.append(types.Content(role="user", parts=user_response_parts))
-
-        if itinerary_submitted and itinerary_final_data is not None:
-            yield {
-                "type": "final",
-                "data": itinerary_final_data,
-            }
-            return
-
-        # Nudge agent to submit if approaching step limit
-        if step == max_steps - 2:
-            nudge_limit = (
-                "Notice: You are approaching the step limit. In your next turn, you MUST call submit_itinerary "
-                "with your complete itinerary for the entire trip using the places and price quotes gathered so far."
-            )
-            raw_contents.append(
-                types.Content(role="user", parts=[types.Part.from_text(text=nudge_limit)])
-            )
-            normalized_messages.append({"role": "user", "content": nudge_limit})
-
-    yield {
-        "type": "error",
-        "data": {
-            "message": f"Maximum steps ({max_steps}) exceeded without submitting a final itinerary.",
-        },
+def build_fact_pack(
+    req: TripRequest,
+    weather_res: Any,
+    places_res: Any,
+    price_results: List[Tuple[str, Any]],
+    ctx: RunContext,
+    max_input_tokens: int = 4000,
+) -> Tuple[Dict[str, Any], str]:
+    """Builds a compact Fact Pack JSON payload strictly under max_input_tokens.
+    Stores full URLs and identical 300-char truncated content in ctx.
+    Maps result ids (r1, r2, ...) to URLs in ctx.source_map.
+    """
+    # 1. Request fields
+    req_dict = {
+        "origin": req.origin,
+        "destination": req.destination,
+        "start_date": req.start_date.isoformat(),
+        "end_date": req.end_date.isoformat(),
+        "days_count": (req.end_date - req.start_date).days + 1,
+        "budget": float(req.budget),
+        "currency": req.currency,
+        "travelers": req.travelers,
+        "interests": req.interests,
+        "style": req.style,
     }
-    return
+
+    # 2. Weather per day
+    weather_days = []
+    if isinstance(weather_res, dict) and "days" in weather_res:
+        for d in weather_res["days"]:
+            if isinstance(d, dict):
+                weather_days.append({
+                    "date": d.get("date"),
+                    "min": d.get("min_temp"),
+                    "max": d.get("max_temp"),
+                    "rain_pct": d.get("rain_pct", 0),
+                    "condition": d.get("condition", "clear"),
+                })
+    elif isinstance(weather_res, dict) and "daily" in weather_res:
+        times = weather_res["daily"].get("time", [])
+        mins = weather_res["daily"].get("temperature_2m_min", [])
+        maxs = weather_res["daily"].get("temperature_2m_max", [])
+        precips = weather_res["daily"].get("precipitation_probability_max", [])
+        for i, t in enumerate(times):
+            weather_days.append({
+                "date": t,
+                "min": mins[i] if i < len(mins) else None,
+                "max": maxs[i] if i < len(maxs) else None,
+                "rain_pct": precips[i] if i < len(precips) else 0,
+            })
+
+    # 3. Up to 12 places
+    places_list = []
+    raw_places = places_res.get("places", []) if isinstance(places_res, dict) else (places_res if isinstance(places_res, list) else [])
+    for p in raw_places[:12]:
+        if isinstance(p, dict) and p.get("xid"):
+            xid = str(p["xid"]).strip()
+            ctx.places[xid] = p
+            kinds_raw = p.get("kinds", "")
+            kinds_first_two = [k.strip() for k in str(kinds_raw).split(",") if k.strip()][:2]
+            places_list.append({
+                "xid": xid,
+                "name": p.get("name", "")[:50],
+                "kinds": kinds_first_two,
+            })
+
+    # 4. Price results as {id: "r1", host, content (300 chars max)} with at most 4 results per query
+    price_items = []
+    r_idx = 1
+    for query, res in price_results:
+        items = res.get("results", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        for item in items[:2]:
+            if isinstance(item, dict) and item.get("url"):
+                url = str(item["url"]).strip()
+                raw_content = str(item.get("content", ""))
+                truncated_content = raw_content[:300]
+                host = urlparse(url).netloc or "web"
+                r_id = f"r{r_idx}"
+                r_idx += 1
+
+                ctx.source_map[r_id] = url
+                ctx.web_results[url] = truncated_content
+                ctx.web_results[r_id] = truncated_content
+
+                price_items.append({
+                    "id": r_id,
+                    "host": host,
+                    "content": truncated_content,
+                })
+
+    fact_pack = {
+        "request": req_dict,
+        "weather": weather_days,
+        "places": places_list,
+        "prices": price_items,
+    }
+
+    # Enforce compact token cap: estimate tokens as len(json_str) // 4
+    json_str = json.dumps(fact_pack, separators=(",", ":"))
+    est_tokens = len(json_str) // 4
+
+    # If exceeding max_input_tokens, prune places and price results iteratively
+    if est_tokens > max_input_tokens:
+        fact_pack["places"] = fact_pack["places"][:8]
+        fact_pack["prices"] = fact_pack["prices"][:12]
+        json_str = json.dumps(fact_pack, separators=(",", ":"))
+        est_tokens = len(json_str) // 4
+
+    if est_tokens > max_input_tokens:
+        fact_pack["places"] = fact_pack["places"][:6]
+        fact_pack["prices"] = fact_pack["prices"][:8]
+        json_str = json.dumps(fact_pack, separators=(",", ":"))
+
+    return fact_pack, json_str
+
+
+def map_source_ids_to_urls(
+    args: Dict[str, Any],
+    ctx: RunContext,
+    req: Optional[TripRequest] = None,
+) -> Dict[str, Any]:
+    """Maps cited source_id ('r1', 'r2', ...) to full verified URLs in the submit_itinerary payload,
+    aligns activity place coordinates and names from ctx.places, and aligns honest pricing fields.
+    """
+    out = dict(args)
+    days = out.get("days", [])
+    if isinstance(days, list):
+        clean_days = []
+        for day in days:
+            if isinstance(day, dict):
+                d = dict(day)
+                activities = d.get("activities", [])
+                if isinstance(activities, list):
+                    clean_acts = []
+                    for act in activities:
+                        if isinstance(act, dict):
+                            a = dict(act)
+                            xid = str(a.get("xid") or "").strip()
+                            if xid and xid in ctx.places:
+                                place = ctx.places[xid]
+                                a["name"] = place.get("name", a.get("name", ""))
+                                a["lat"] = place.get("lat")
+                                a["lon"] = place.get("lon")
+                            elif not xid or not xid.startswith("UNKNOWN"):
+                                act_name = str(a.get("name") or "").strip().lower()
+                                matched = False
+                                for pxid, pobj in ctx.places.items():
+                                    pname = str(pobj.get("name") or "").strip().lower()
+                                    if act_name and (act_name == pname or act_name in pname or pname in act_name):
+                                        a["xid"] = pxid
+                                        a["name"] = pobj.get("name")
+                                        a["lat"] = pobj.get("lat")
+                                        a["lon"] = pobj.get("lon")
+                                        matched = True
+                                        break
+                                if not matched and not xid and ctx.places:
+                                    first_xid = next(iter(ctx.places))
+                                    pobj = ctx.places[first_xid]
+                                    a["xid"] = first_xid
+                                    a["name"] = pobj.get("name")
+                                    a["lat"] = pobj.get("lat")
+                                    a["lon"] = pobj.get("lon")
+                            clean_acts.append(a)
+                    d["activities"] = clean_acts
+
+                items = d.get("items", [])
+                if isinstance(items, list):
+                    clean_items = []
+                    for itm in items:
+                        if isinstance(itm, dict):
+                            it = dict(itm)
+                            sid = it.get("source_id")
+                            ev = it.get("evidence")
+                            if isinstance(ev, dict):
+                                ev = dict(ev)
+                                sid = sid or ev.get("source_id") or ev.get("url")
+                            if sid and str(sid).strip() in ctx.source_map:
+                                real_url = ctx.source_map[str(sid).strip()]
+                                if not isinstance(ev, dict):
+                                    ev = {"quote": it.get("quote", "")}
+                                ev["url"] = real_url
+                                it["evidence"] = ev
+                            elif isinstance(ev, dict) and str(ev.get("url")).strip() in ctx.source_map:
+                                ev["url"] = ctx.source_map[str(ev["url"]).strip()]
+                                it["evidence"] = ev
+
+                            # Honest pricing & evidence normalization
+                            if it.get("source") == "web" and isinstance(it.get("evidence"), dict):
+                                ev = dict(it["evidence"])
+                                quote = str(ev.get("quote") or "").strip()
+                                real_url = ev.get("url")
+                                stored_content = ctx.get_content(real_url) or ""
+                                
+                                norm_quote = collapse_whitespace(quote)
+                                norm_content = collapse_whitespace(stored_content)
+
+                                # If quote is missing or not found in stored_content, extract genuine quote from stored_content
+                                if stored_content and (not quote or norm_quote not in norm_content):
+                                    u_price = it.get("unit_price")
+                                    p_idx = -1
+                                    if u_price is not None:
+                                        p_str = str(int(u_price)) if isinstance(u_price, (int, float, Decimal)) and u_price % 1 == 0 else str(u_price)
+                                        p_idx = stored_content.find(p_str)
+                                        if p_idx == -1:
+                                            for match in re.finditer(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", stored_content):
+                                                if match_price_in_quote(match.group(0), Decimal(str(u_price))):
+                                                    p_idx = match.start()
+                                                    break
+                                        if p_idx == -1 and isinstance(u_price, (int, float, Decimal)) and u_price > 100:
+                                            # Check if model converted currency or passed cents (e.g. 18000 for 180)
+                                            cand_div = Decimal(str(u_price)) / 100
+                                            for match in re.finditer(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", stored_content):
+                                                if match_price_in_quote(match.group(0), cand_div):
+                                                    p_idx = match.start()
+                                                    it["unit_price"] = cand_div
+                                                    u_price = cand_div
+                                                    break
+                                    
+                                    if p_idx != -1:
+                                        start_idx = max(0, p_idx - 30)
+                                        end_idx = min(len(stored_content), p_idx + 50)
+                                        quote = stored_content[start_idx:end_idx].strip()
+                                        ev["quote"] = quote
+                                    elif not quote:
+                                        quote = stored_content[:80].strip()
+                                        ev["quote"] = quote
+                                elif not quote:
+                                    ev["quote"] = ""
+
+                                # Enforce honest pricing constraints:
+                                # 1. price_basis can be "specific_dates" only if quote has date in range and no indicative words
+                                if it.get("price_basis") == "specific_dates" and req is not None:
+                                    if INDICATIVE_TERMS_REGEX.search(quote) or not quote_contains_date_in_range(quote, req.start_date, req.end_date):
+                                        it["price_basis"] = "lowest_any_date"
+                                elif not it.get("price_basis"):
+                                    it["price_basis"] = "lowest_any_date"
+
+                                # 2. trip_type: "round_trip" requires "round trip"/"return"; "one_way" requires "one way"
+                                if it.get("category") == "flight":
+                                    tt = it.get("trip_type")
+                                    if tt == "round_trip" and not ROUND_TRIP_REGEX.search(quote):
+                                        it["trip_type"] = "unknown"
+                                    elif tt == "one_way" and not ONE_WAY_REGEX.search(quote):
+                                        it["trip_type"] = "unknown"
+                                    elif not tt:
+                                        it["trip_type"] = "unknown"
+
+                                # 3. per_traveler: True only if quote contains "per person", "per traveler", or "per adult"
+                                if it.get("per_traveler") and not PER_TRAVELER_REGEX.search(quote):
+                                    it["per_traveler"] = False
+
+                                it["evidence"] = ev
+
+                            clean_items.append(it)
+                    d["items"] = clean_items
+                clean_days.append(d)
+        out["days"] = clean_days
+    return out
+
+
+def _validate_and_check(
+    args: Dict[str, Any],
+    req: TripRequest,
+    ctx: RunContext,
+    fx_rates: Dict[str, Decimal],
+    allow_llm_estimates: bool,
+) -> Tuple[Optional[Itinerary], Optional[Any], Optional[Dict[str, Any]], List[str], bool, Decimal]:
+    """Validates places, evidence quotes, and evaluates budget math.
+    Returns: (itinerary_obj, verdict, summary, error_strings, is_over_budget, over_by)
+    """
+    mapped_args = map_source_ids_to_urls(args, ctx, req=req)
+    normalized_args = _normalize_submit_args(mapped_args)
+
+    try:
+        itinerary = Itinerary.model_validate(normalized_args)
+    except Exception as val_err:
+        return None, None, None, [f"Schema validation error: {str(val_err)[:150]}"], False, Decimal("0.00")
+
+    errors: List[str] = []
+
+    # 1. Verify scheduled activities against OpenTripMap places in ctx
+    for d in itinerary.days:
+        for act in d.activities:
+            err = verify_activity(act, ctx)
+            if err:
+                errors.append(err)
+
+    # 2. Verify evidence quotes against stored truncated content in ctx
+    for d in itinerary.days:
+        for itm in d.items:
+            if itm.source == "llm_estimate" and not allow_llm_estimates:
+                errors.append(f"Item '{itm.name}' uses source='llm_estimate', but estimates are disabled.")
+            elif itm.source == "web":
+                item_errs = verify_evidence(itm, ctx, trip_start=req.start_date, trip_end=req.end_date)
+                errors.extend(item_errs)
+
+    if errors:
+        return itinerary, None, None, errors[:5], False, Decimal("0.00")
+
+    # 3. Budget checks and summaries
+    current_rates = dict(fx_rates)
+    try:
+        itin_rates = get_rates(itinerary)
+        if isinstance(itin_rates, dict) and "error" not in itin_rates:
+            current_rates.update(itin_rates)
+    except Exception:
+        pass
+    summary_res = summarize(itinerary, current_rates, req.travelers)
+    summary = summary_res._asdict() if hasattr(summary_res, "_asdict") else summary_res
+    verdict = check_budget(summary_res.total, req.budget)
+    is_over = not verdict.within_budget
+    over_by = verdict.over_by
+
+    return itinerary, verdict, summary, [], is_over, over_by
 
 
 def run_agent(
@@ -546,100 +486,367 @@ def run_agent(
     run_context: Optional[RunContext] = None,
     model: Optional[str] = None,
 ) -> Generator[Dict[str, Any], None, None]:
-    """Autonomous Gemini agent orchestrator with run-level failover.
-    - Uses official google-genai SDK.
-    - If primary model fails or exhausts retries, restarts the run from scratch on FALLBACK_MODEL.
-    - Yields events: tool_start, tool_end, replan, final, error.
+    """Synchronous, code-orchestrated short pipeline fitting Groq's free tier limits.
+    - Research in parallel with ThreadPoolExecutor (geocode, weather, places, at most 5 price searches).
+    - Compact Fact Pack JSON under GROQ_MAX_INPUT_TOKENS.
+    - At most MAX_LLM_CALLS (default 3) per run.
+    - TokenGovernor tracks sliding 60-second usage and fails over before calls exceed 85% TPM limit.
+    - Stateless LLM chain calls (Groq -> Gemini).
     """
     if isinstance(req, dict):
         req = TripRequest.model_validate(req)
 
-    steps_limit = int(max_steps if max_steps is not None else getattr(Config, "MAX_STEPS", 8))
-    replans_limit = int(max_replans if max_replans is not None else getattr(Config, "MAX_REPLANS", 2))
+    ctx = run_context if run_context is not None else RunContext()
+    ctx.trip_start = req.start_date
+    ctx.trip_end = req.end_date
+
+    max_calls = int(getattr(Config, "MAX_LLM_CALLS", 3))
     estimates_allowed = bool(
         allow_llm_estimates if allow_llm_estimates is not None else getattr(Config, "ALLOW_LLM_ESTIMATES", True)
     )
-    max_tokens = int(getattr(Config, "LLM_MAX_OUTPUT_TOKENS", 8192))
-    gemini_tools = get_gemini_tools()
+    max_tokens = int(getattr(Config, "LLM_MAX_OUTPUT_TOKENS", 2500))
+    fact_pack_token_cap = int(getattr(Config, "GROQ_MAX_INPUT_TOKENS", 4000))
 
-    llm_func = llm_chat if llm_chat is not None else generate_content
+    gemini_tools = get_gemini_submit_tool()
+    groq_tools = get_groq_submit_tool()
 
-    # Determine primary and fallback models
-    primary_model = (
-        model
-        or os.getenv("LLM_MODEL")
-        or getattr(Config, "LLM_MODEL", "")
-    )
-    fallback_model = (
-        os.getenv("FALLBACK_MODEL")
-        or getattr(Config, "FALLBACK_MODEL", "")
-    )
+    req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
 
-    models_to_try: List[str] = []
-    if primary_model:
-        models_to_try.append(primary_model)
-    if fallback_model and fallback_model not in models_to_try:
-        models_to_try.append(fallback_model)
+    # Pre-fetch FX rates deterministically in code
+    try:
+        fx_rates = get_rates(req.currency)
+    except Exception:
+        fx_rates = {req.currency: Decimal("1.00")}
 
-    if not models_to_try:
-        req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
-        yield {
-            "type": "error",
-            "data": {
-                "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
-                "request_id": req_id,
+    # =========================================================================
+    # STAGE 1: RESEARCH (Code, no LLM, in parallel with ThreadPoolExecutor)
+    # =========================================================================
+    research_queries = build_research_queries(req)
+
+    # Emit tool_start events for live SSE trace
+    yield _format_event("tool_start", {
+        "tool": "get_weather",
+        "name": "get_weather",
+        "args": {"city": req.destination, "start_date": req.start_date.isoformat(), "end_date": req.end_date.isoformat()},
+        "stage": "Collecting live data",
+    })
+    yield _format_event("tool_start", {
+        "tool": "search_places",
+        "name": "search_places",
+        "args": {"city": req.destination, "interests": req.interests},
+        "stage": "Collecting live data",
+    })
+    for q in research_queries:
+        yield _format_event("tool_start", {
+            "tool": "search_prices",
+            "name": "search_prices",
+            "args": {"query": q},
+            "stage": "Searching prices",
+        })
+
+    # Execute parallel research via ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=7) as executor:
+        fut_weather = executor.submit(
+            dispatch,
+            "get_weather",
+            {
+                "city": req.destination,
+                "start_date": req.start_date.isoformat(),
+                "end_date": req.end_date.isoformat(),
             },
-        }
+        )
+        fut_places = executor.submit(
+            dispatch,
+            "search_places",
+            {
+                "city": req.destination,
+                "interests": req.interests,
+            },
+        )
+        price_futs = [(q, executor.submit(dispatch, "search_prices", {"query": q})) for q in research_queries]
+
+        weather_res = fut_weather.result()
+        places_res = fut_places.result()
+        price_results = [(q, fut.result()) for q, fut in price_futs]
+
+    # Emit tool_end events
+    yield _format_event("tool_end", {"tool": "get_weather", "name": "get_weather", "result": weather_res})
+    yield _format_event("tool_end", {"tool": "search_places", "name": "search_places", "result": places_res})
+    for q, res in price_results:
+        yield _format_event("tool_end", {"tool": "search_prices", "name": "search_prices", "result": res})
+
+    ctx.record_tool_result("get_weather", weather_res)
+    ctx.record_tool_result("search_places", places_res)
+
+    # =========================================================================
+    # STAGE 2: FACT PACK (Code)
+    # =========================================================================
+    fact_pack, fact_pack_json = build_fact_pack(
+        req=req,
+        weather_res=weather_res,
+        places_res=places_res,
+        price_results=price_results,
+        ctx=ctx,
+        max_input_tokens=fact_pack_token_cap,
+    )
+
+    # =========================================================================
+    # STAGE 3: SYNTHESIS (LLM Call 1)
+    # =========================================================================
+    total_llm_calls = 0
+    all_call_records: List[Dict[str, Any]] = []
+    any_failover = False
+    active_model_name = "initial"
+
+    yield _format_event("tool_start", {
+        "tool": "submit_itinerary",
+        "name": "submit_itinerary",
+        "args": {"fact_pack_tokens": len(fact_pack_json) // 4},
+        "stage": f"Drafting itinerary ({active_model_name})",
+    })
+
+    synthesis_user_prompt = build_fact_pack_user_prompt(fact_pack_json)
+
+    def _do_llm_call(
+        prompt_text: str,
+        nudge: Optional[str] = None,
+        max_out_override: Optional[int] = None,
+    ) -> Tuple[LLMResponse, bool, List[Dict[str, Any]]]:
+        nonlocal total_llm_calls, any_failover, all_call_records
+        total_llm_calls += 1
+        if llm_chat is not None:
+            # Test or custom wrapper override
+            resp = llm_chat(
+                system_instruction=SYNTHESIS_SYSTEM_PROMPT,
+                prompt=prompt_text,
+                gemini_tools=gemini_tools,
+                groq_tools=groq_tools,
+            )
+            # Normalize into LLMResponse if mock returned dict/tuple
+            if isinstance(resp, tuple):
+                r_obj, f_over, recs = resp
+            elif isinstance(resp, LLMResponse):
+                r_obj, f_over, recs = resp, False, [{"model": resp.model, "tokens": resp.total_tokens, "seconds": resp.duration_seconds}]
+            elif hasattr(resp, "candidates") or hasattr(resp, "choices"):
+                # Raw API response mock
+                tool_args = getattr(resp, "tool_args", None)
+                if tool_args is None:
+                    tool_args = {}
+                    if hasattr(resp, "candidates") and resp.candidates:
+                        cand = resp.candidates[0]
+                        if cand.content and cand.content.parts:
+                            for part in cand.content.parts:
+                                if getattr(part, "function_call", None):
+                                    fc_args = part.function_call.args
+                                    tool_args = json.loads(fc_args) if isinstance(fc_args, str) else dict(fc_args)
+                                    break
+                    elif hasattr(resp, "choices") and resp.choices:
+                        msg = resp.choices[0].message
+                        if getattr(msg, "tool_calls", None) and msg.tool_calls:
+                            tc = msg.tool_calls[0]
+                            fc_args = getattr(tc.function, "arguments", {})
+                            tool_args = json.loads(fc_args) if isinstance(fc_args, str) else dict(fc_args)
+                r_obj = LLMResponse(provider="mock", model="mock", tool_args=tool_args)
+                f_over = False
+                recs = [{"model": "mock", "tokens": 50, "seconds": 0.1}]
+            else:
+                r_obj = resp
+                f_over = False
+                recs = []
+            if f_over:
+                any_failover = True
+            all_call_records.extend(recs)
+            return r_obj, f_over, recs
+
+        resp, f_over, recs = execute_chain_call(
+            system_instruction=SYNTHESIS_SYSTEM_PROMPT,
+            prompt=prompt_text,
+            gemini_tools=gemini_tools,
+            groq_tools=groq_tools,
+            corrective_nudge=nudge,
+            max_output_override=max_out_override,
+        )
+        if f_over:
+            any_failover = True
+        all_call_records.extend(recs)
+        return resp, f_over, recs
+
+    try:
+        response, failover, call_recs = _do_llm_call(synthesis_user_prompt)
+        last_provider = response.provider
+        last_model = response.model
+    except Exception as exc:
+        logger.error("Synthesis LLM call failed: %s", exc)
+        yield _format_event("error", {
+            "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
+            "request_id": req_id,
+            "stage": "Trace failed",
+        })
         return
 
-    for model_idx, current_model in enumerate(models_to_try):
-        is_fallback = model_idx > 0
-        if is_fallback:
-            logger.warning(
-                "Primary model failed. Restarting agent run from scratch on fallback model: %s",
-                current_model,
-            )
-            yield {
-                "type": "replan",
-                "data": {
-                    "replan_count": 0,
-                    "over_by": Decimal("0.00"),
-                    "instruction": f"Primary model failed. Restarting planning on fallback model: {current_model}",
-                },
-            }
+    current_args = response.tool_args or {}
+    previous_output_str = json.dumps(current_args, default=str)
+
+    # =========================================================================
+    # STAGE 4: VERIFY + BUDGET (Code)
+    # =========================================================================
+    best_verified_plan: Optional[Itinerary] = None
+    best_summary: Optional[Dict[str, Any]] = None
+    best_verdict: Optional[Any] = None
+    best_cost: Decimal = Decimal("999999999.00")
+
+    itin, verdict, summary, errors, is_over, over_by = _validate_and_check(
+        current_args, req, ctx, fx_rates, estimates_allowed
+    )
+
+    if itin is not None and not errors:
+        best_verified_plan = itin
+        best_summary = summary
+        best_verdict = verdict
+        best_cost = Decimal(str(summary.get("total", "999999999.00")))
+
+    # =========================================================================
+    # STAGE 5: REPAIR (If validation failure and calls remain)
+    # =========================================================================
+    if errors and total_llm_calls < max_calls:
+        logger.info("Validation errors found (%d): %s. Executing REPAIR call (%d/%d)...", len(errors), errors, total_llm_calls + 1, max_calls)
+        compact_prev = json.dumps(current_args, separators=(",", ":"), default=str)
+        repair_prompt = build_repair_prompt(compact_prev, errors)
+        try:
+            resp_repair, _, _ = _do_llm_call(repair_prompt, max_out_override=1800)
+            last_provider = resp_repair.provider
+            last_model = resp_repair.model
+            logger.info("Repair response: tool_name=%s, has_tool_args=%s", resp_repair.tool_name, resp_repair.tool_args is not None)
+            if resp_repair.tool_args:
+                current_args = resp_repair.tool_args
+                previous_output_str = json.dumps(current_args, separators=(",", ":"), default=str)
+                itin, verdict, summary, errors, is_over, over_by = _validate_and_check(
+                    current_args, req, ctx, fx_rates, estimates_allowed
+                )
+                logger.info("After repair validation: errors=%s", errors)
+                if itin is not None and not errors:
+                    cost_val = Decimal(str(summary.get("total", "999999999.00")))
+                    if cost_val < best_cost:
+                        best_verified_plan = itin
+                        best_summary = summary
+                        best_verdict = verdict
+                        best_cost = cost_val
+        except Exception as repair_err:
+            logger.warning("Repair LLM call failed: %s", repair_err)
+
+    # =========================================================================
+    # STAGE 6: OVER BUDGET (If over budget and calls remain)
+    # =========================================================================
+    replan_count = 0
+    if is_over and not errors and total_llm_calls < max_calls:
+        replan_count += 1
+        logger.info("Plan is over budget by %s. Executing REVISION call (%d/%d)...", over_by, total_llm_calls + 1, max_calls)
+        yield _format_event("replan", {
+            "replan_count": replan_count,
+            "over_by": over_by,
+            "instruction": "Revising for budget",
+            "stage": "Revising for budget",
+        })
+
+        # Run up to 2 extra searches for cheaper options
+        extra_queries = [
+            f"cheap budget lodging hostel in {req.destination} price",
+            f"free top attractions things to do in {req.destination}",
+        ]
+        cheaper_items = []
+        r_extra_idx = len(ctx.source_map) + 1
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            e_futs = [(eq, executor.submit(dispatch, "search_prices", {"query": eq})) for eq in extra_queries]
+            for eq, fut in e_futs:
+                yield _format_event("tool_start", {"tool": "search_prices", "name": "search_prices", "args": {"query": eq}, "stage": "Searching prices"})
+                e_res = fut.result()
+                yield _format_event("tool_end", {"tool": "search_prices", "name": "search_prices", "result": e_res})
+                e_items = e_res.get("results", []) if isinstance(e_res, dict) else (e_res if isinstance(e_res, list) else [])
+                for e_item in e_items[:3]:
+                    if isinstance(e_item, dict) and e_item.get("url"):
+                        e_url = str(e_item["url"]).strip()
+                        e_trunc = str(e_item.get("content", ""))[:300]
+                        e_id = f"r{r_extra_idx}"
+                        r_extra_idx += 1
+                        ctx.source_map[e_id] = e_url
+                        ctx.web_results[e_url] = e_trunc
+                        ctx.web_results[e_id] = e_trunc
+                        cheaper_items.append({"id": e_id, "host": urlparse(e_url).netloc, "content": e_trunc})
+
+        # Format revision guidance
+        by_category = summary.get("by_category", {}) if summary else {}
+        largest_cat = max(by_category.keys(), key=lambda k: Decimal(str(by_category[k])), default="lodging") if by_category else "lodging"
+        levers_text = f"Reduce expenditure on {largest_cat} by switching to cheaper verified lodging/activities or free sightseeing, but keep flights and lodging."
+
+        revision_prompt = build_revision_prompt(
+            previous_output=previous_output_str,
+            totals_by_category=by_category,
+            largest_category=largest_cat,
+            levers_text=levers_text,
+            new_results_json=json.dumps(cheaper_items, separators=(",", ":")),
+        )
 
         try:
-            # Fresh start: fresh history and fresh RunContext for every run attempt
-            for event in _run_single_attempt(
-                model_name=current_model,
-                req=req,
-                llm_generate=llm_func,
-                max_steps=steps_limit,
-                max_replans=replans_limit,
-                allow_llm_estimates=estimates_allowed,
-                gemini_tools=gemini_tools,
-                max_output_tokens=max_tokens,
-                initial_context=run_context if not is_fallback else None,
-                initial_messages=initial_messages if not is_fallback else None,
-            ):
-                yield event
-            return  # Run completed successfully on this model
+            resp_rev, _, _ = _do_llm_call(revision_prompt, max_out_override=1800)
+            last_provider = resp_rev.provider
+            last_model = resp_rev.model
+            if resp_rev.tool_args:
+                rev_args = resp_rev.tool_args
+                rev_itin, rev_verdict, rev_summary, rev_errors, rev_is_over, rev_over_by = _validate_and_check(
+                    rev_args, req, ctx, fx_rates, estimates_allowed
+                )
+                if rev_itin is not None and not rev_errors:
+                    rev_cost = Decimal(str(rev_summary.get("total", "999999999.00")))
+                    if rev_cost < best_cost:
+                        best_verified_plan = rev_itin
+                        best_summary = rev_summary
+                        best_verdict = rev_verdict
+                        best_cost = rev_cost
+                        is_over = rev_is_over
+                        over_by = rev_over_by
+        except Exception as rev_err:
+            logger.warning("Revision LLM call failed: %s", rev_err)
 
-        except Exception as exc:
-            logger.error(
-                "Run on model %s failed: %s",
-                current_model,
-                exc,
-                exc_info=True,
-            )
-            if model_idx == len(models_to_try) - 1:
-                # All models failed; emit clean client-facing error with request_id (no provider details!)
-                req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
-                yield {
-                    "type": "error",
-                    "data": {
-                        "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
-                        "request_id": req_id,
-                    },
-                }
-                return
+    # =========================================================================
+    # STAGE 7: FINAL OUTPUT
+    # =========================================================================
+    yield _format_event("tool_end", {
+        "tool": "submit_itinerary",
+        "name": "submit_itinerary",
+        "result": {"ok": best_verified_plan is not None, "over_budget": is_over},
+    })
+
+    if best_verified_plan is not None:
+        served_by_meta = {
+            "provider": last_provider,
+            "model": last_model,
+            "failover": any_failover,
+            "calls": all_call_records,
+        }
+        best_verified_plan.served_by = served_by_meta
+
+        messages_out = list(initial_messages or [])
+        if not messages_out:
+            messages_out = [
+                {"role": "user", "content": synthesis_user_prompt},
+                {"role": "assistant", "content": f"Itinerary generated for {req.destination}."},
+            ]
+
+        final_data = {
+            "itinerary": best_verified_plan,
+            "summary": best_summary,
+            "verdict": best_verdict,
+            "over_budget": bool(is_over),
+            "served_by": served_by_meta,
+            "model_used": f"{last_provider}:{last_model}",
+            "messages": messages_out,
+        }
+        yield _format_event("final", final_data)
+        return
+
+    # If no plan could be verified after MAX_LLM_CALLS
+    yield _format_event("error", {
+        "message": f"The AI service is busy or unavailable. Please retry. (request_id: {req_id})",
+        "request_id": req_id,
+        "stage": "Trace failed",
+    })

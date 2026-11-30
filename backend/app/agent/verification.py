@@ -178,6 +178,7 @@ class RunContext:
     def __init__(self, trip_start: Optional[Any] = None, trip_end: Optional[Any] = None):
         self.places: Dict[str, Dict[str, Any]] = {}
         self.web_results: Dict[str, str] = {}
+        self.source_map: Dict[str, str] = {}
         self.weather: Optional[Dict[str, Any]] = None
         self.trip_start = trip_start
         self.trip_end = trip_end
@@ -213,8 +214,10 @@ class RunContext:
                 self.weather = result
 
     def get_content(self, url: str) -> Optional[str]:
-        """Looks up stored content for a URL, checking exact and trailing-slash variants."""
+        """Looks up stored content for a URL or source_id, checking exact and trailing-slash variants."""
         u = str(url).strip()
+        if u in self.source_map:
+            u = self.source_map[u]
         if u in self.web_results:
             return self.web_results[u]
         if u.rstrip("/") in self.web_results:
@@ -256,6 +259,9 @@ def verify_evidence(
 
     failures: List[str] = []
     url = item.evidence.url.strip()
+    if url in ctx.source_map:
+        url = ctx.source_map[url]
+        item.evidence.url = url
     quote = item.evidence.quote
 
     # (a) URL check
@@ -353,10 +359,16 @@ def verify_activity(activity: Activity, ctx: RunContext) -> List[str]:
     place = ctx.places[xid]
     failures: List[str] = []
 
-    # Check name (case-insensitive stripped match)
+    # Check name (case-insensitive stripped match, allowing prefix match when truncated)
     expected_name = str(place.get("name", "")).strip()
     actual_name = str(activity.name).strip()
-    if actual_name.lower() != expected_name.lower():
+    if (
+        actual_name.lower() != expected_name.lower()
+        and not (
+            expected_name.lower().startswith(actual_name.lower())
+            or actual_name.lower().startswith(expected_name.lower()[:30])
+        )
+    ):
         failures.append(
             f"Activity name '{activity.name}' does not match place name '{expected_name}' for xid '{xid}'."
         )

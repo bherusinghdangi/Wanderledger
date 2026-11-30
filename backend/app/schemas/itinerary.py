@@ -1,7 +1,7 @@
 from datetime import date as dt_date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
-from typing import Any, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -141,6 +141,7 @@ class Itinerary(BaseModel):
     currency: str = Field(..., min_length=3, max_length=3, description="User's base currency")
     days: List[Day] = Field(default_factory=list, description="Planned days")
     unpriced: List[Unpriced] = Field(default_factory=list, description="Unpriced items")
+    served_by: Optional[Dict[str, Any]] = Field(default=None, description="Metadata of provider/model that served this plan")
 
     @field_validator("currency", mode="before")
     @classmethod

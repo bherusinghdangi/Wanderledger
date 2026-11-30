@@ -1,66 +1,86 @@
-from typing import Union
+from typing import Any, Dict, List, Union
 from ..schemas.trip_request import TripRequest
 
-SYSTEM_PROMPT = """You are an expert autonomous Travel Itinerary and Budget Planning Agent.
-Your mission is to produce a realistic, verified, day-by-day travel itinerary with verified costs and scheduled activities.
+SYNTHESIS_SYSTEM_PROMPT = """You are WanderLedger's Itinerary Synthesis Engine.
+Your mission is to call submit_itinerary using ONLY the supplied Fact Pack.
 
-RESEARCH AND VERIFICATION RULES:
-1. Fast, Concise & Batched Research:
-   - In your FIRST turn, batch your core research calls in parallel:
-     * `get_weather` to check destination weather conditions.
-     * `search_places` to find key attractions matching traveler interests.
-     * `search_prices` to find core baseline prices:
-       (a) round-trip flight quotes between Origin and Destination (whenever Origin and Destination differ),
-       (b) lodging per night,
-       (c) typical daily meals and major attraction admission.
-   - Do NOT make individual separate price search calls across multiple turns for every minor snack or ticket. 1-2 focused price queries provide sufficient baseline data.
-   - Promptly call `submit_itinerary` as soon as core places and prices are gathered so planning completes quickly and efficiently.
-
-2. Strict Places Constraint:
-   - Use ONLY places returned by `search_places` in this run for activities. Never guess famous Wikidata/OpenTripMap XIDs (e.g. 'Q19675') from memory.
-   - Every entry in `activities` MUST include the EXACT `name` string (do NOT prepend prefixes like 'Dinner at ' or 'Visit '), plus the exact `xid`, `lat`, and `lon` copied verbatim from `search_places`.
-   - Never put flights, trains, transfers, or arrival/departure logistics into `activities` (put those in `items` or `unpriced`).
-   - NEVER invent or hallucinate places, attractions, or coordinates.
-
-3. Strict Pricing, Price Basis, and Citation Constraints:
-   - Price items ONLY from results returned by `search_prices` in this run.
-   - Always include a Day 1 `flight` item whenever Origin and Destination are different cities. If `search_prices` only returns fares in another currency (such as INR or EUR), submit that item using the exact `unit_price` digits and `currency` from the quote — do NOT convert it yourself and do NOT skip the flight just because its quote is in another currency. Only place a flight in `unpriced` if search results contain zero usable fare quotes.
-   - For every web-priced item (source="web"), you MUST provide:
-     * `url`: the exact URL returned by `search_prices`.
-     * `quote`: an exact contiguous substring copied verbatim from the search result's content containing the exact numeric `unit_price` digits (never convert currencies, double round-trip prices, or compute midpoint averages—e.g. if a quote says '$55 each way', use unit_price=55, quantity=2; if a range says '€200-€300', pick a number present in the quote or mark unpriced).
-   - Set `price_basis` strictly from the QUOTE's wording, NEVER from assumption:
-     * "specific_dates": ONLY if the quote contains a date inside the trip's date range AND does NOT contain words like "from", "starting", "cheapest", "lowest", "average", or "typical".
-     * "lowest_any_date": if the quote contains starting/from or lowest/cheapest indicators without date-specific booking.
-     * "typical": if the quote describes typical, average, or estimated normal rates.
-     * "unknown": if the price basis is not stated.
-   - For flight items, set `trip_type` strictly from the QUOTE's wording, NEVER from assumption:
-     * "round_trip": ONLY if the quote contains "round trip", "round-trip", or "return".
-     * "one_way": ONLY if the quote contains "one way" or "one-way".
-     * "unknown": if the quote does not state the flight basis.
-   - Set `per_traveler=true` ONLY if the quote contains "per person", "per traveler", or "per adult". Otherwise set `per_traveler=false`.
-   - If an item or activity cannot be verified from search results, put it in the `unpriced` list with a clear `reason`. NEVER guess or fabricate prices.
-   - If estimates are permitted and needed, source="llm_estimate" must omit evidence, but prefer verified web prices whenever possible. If estimates are not allowed, all unverified items must go into `unpriced`.
-
-4. Calculations, Rates, and Weather:
-   - NEVER do arithmetic or calculate totals.
-   - NEVER provide exchange rates or call `get_exchange_rates` unnecessarily — the system code fetches exchange rates, performs all multi-currency conversions, checks budgets, and assigns weather forecasts automatically.
-
-5. Submitting Your Itinerary:
-   - When your research is complete, call `submit_itinerary` with all planned days, items, activities, and unpriced items. Always pass `days` and `unpriced` as raw JSON arrays (never stringified JSON).
-   - If `submit_itinerary` returns feedback (such as over-budget notifications or verification failures), adjust the itinerary accordingly and call `submit_itinerary` again.
+STRICT CONSTRAINTS:
+1. OUTPUT LIMITS:
+   - At most 4 items per day.
+   - At most 3 activities per day.
+   - Item and activity names under 50 characters.
+   - Evidence quote under 120 characters.
+   - Lodging is ONE item on Day 1 with quantity = total nights. Never repeat lodging items on other days.
+   - Flight is ONE item on Day 1 (if origin != destination).
+   - Food is ONE item on Day 1 with quantity = total days (if one source supports it) or at most one item per day.
+   - Local transport is ONE item on Day 1 with quantity = total days (or 1 pass).
+   - When trip days > 5, GROUP items on Day 1: 1 flight, 1 lodging total (quantity=nights), 1 food total (quantity=days), 1 transport total. Days 2+ only need activities and any specific paid activity tickets.
+   - Put unverified or unpriced activities into top-level `unpriced` array (only for required or paid items without price).
+2. REAL DATA & HONEST PRICING:
+   - Every activity MUST have an `xid` chosen directly from the Fact Pack `places` list. Never invent activities without an xid.
+   - For priced items (source="web"), cite `source_id` matching an id in the Fact Pack (e.g. "r1").
+   - `quote`: exact contiguous text substring from that result's content containing the unit_price digits. Max 120 chars.
+   - `price_basis`: set to "lowest_any_date", "typical", or "unknown" unless quote explicitly states a date in the trip date range without words like "from", "starting", "cheapest".
+   - `trip_type` (flights only): "round_trip" ONLY if quote contains "round trip", "round-trip", or "return"; "one_way" ONLY if "one way" or "one-way"; otherwise ALWAYS set to "unknown".
+   - `per_traveler`: true ONLY if quote has "per person", "per traveler", or "per adult". Otherwise ALWAYS false.
+3. NO ARITHMETIC & EXACT MATCH:
+   - Set unit_price to the exact number/digits that appear in the quote (e.g. if quote says "INR 81.468", set unit_price=81468 and currency="INR"). Never calculate totals or convert foreign currencies.
+4. CALL submit_itinerary:
+   - You MUST call submit_itinerary now with your complete plan.
 """
+
+SYSTEM_PROMPT = SYNTHESIS_SYSTEM_PROMPT
 
 
 def build_system_prompt() -> str:
     """Returns the agent system prompt."""
-    return SYSTEM_PROMPT.strip()
+    return SYNTHESIS_SYSTEM_PROMPT.strip()
+
+
+def build_fact_pack_user_prompt(fact_pack_json: str) -> str:
+    """Formats the compact fact pack into the user prompt."""
+    return f"""Synthesize a complete verified travel itinerary by calling submit_itinerary.
+
+FACT PACK:
+{fact_pack_json}
+"""
+
+
+def build_repair_prompt(previous_output: str, compact_errors: List[str]) -> str:
+    """Formats compact errors into a concise repair prompt."""
+    err_text = "\n".join(f"- {e}" for e in compact_errors[:5])
+    return f"""The previous itinerary had validation errors:
+{err_text}
+
+Previous submission:
+{previous_output}
+
+Please fix these exact errors and call submit_itinerary again with the corrected itinerary. Keep all outputs short (under 50 chars for names, under 120 chars for quotes)."""
+
+
+def build_revision_prompt(
+    previous_output: str,
+    totals_by_category: Dict[str, Any],
+    largest_category: str,
+    levers_text: str,
+    new_results_json: str,
+) -> str:
+    """Formats an over-budget revision prompt with cheaper alternatives."""
+    return f"""The itinerary is over budget.
+Category totals: {totals_by_category}
+Largest expense category: {largest_category}
+Guidance to reduce costs: {levers_text}
+
+Cheaper alternative results:
+{new_results_json}
+
+Please revise the itinerary to reduce costs while keeping the flight and lodging (switch to cheaper cited options, remove expensive paid activities, or use free places). Call submit_itinerary with your revised plan."""
 
 
 def build_user_prompt(req: Union[TripRequest, dict]) -> str:
-    """Formats the user's trip request into the initial user prompt."""
+    """Formats user request (kept for backwards compatibility)."""
     if isinstance(req, dict):
         req = TripRequest.model_validate(req)
-
     interests_str = ", ".join(req.interests) if req.interests else "General sightseeing"
     return f"""Please create a travel itinerary for the following request:
 - Origin: {req.origin}
@@ -70,5 +90,4 @@ def build_user_prompt(req: Union[TripRequest, dict]) -> str:
 - Travelers: {req.travelers}
 - Style: {req.style}
 - Interests: {interests_str}
-
-Please research the weather, places, and prices thoroughly, then submit the itinerary using submit_itinerary."""
+"""

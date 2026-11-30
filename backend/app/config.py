@@ -34,17 +34,6 @@ def _build_engine_options(database_url: str) -> dict:
     return opts
 
 
-def _resolve_model(env_var: str, default: str) -> str:
-    raw = os.getenv(env_var, "").strip()
-    if not raw or raw in ("gemini-2.5-flash", "models/gemini-2.5-flash"):
-        return default
-    raw_lower = raw.lower()
-    for legacy in ("llama", "groq", "qwen", "openai", "gpt"):
-        if legacy in raw_lower:
-            return default
-    return raw
-
-
 class Config:
     """Configuration loaded from environment variables."""
 
@@ -73,11 +62,18 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _build_engine_options(DATABASE_URL)
 
-    # Gemini Configuration (Official google-genai SDK)
+    # LLM Chain & Governor Configuration (Groq + Gemini)
+    LLM_CHAIN = os.getenv(
+        "LLM_CHAIN",
+        "groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b,gemini:gemini-3-flash-preview",
+    )
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-    LLM_MODEL = _resolve_model("LLM_MODEL", "gemini-3-flash-preview")
-    FALLBACK_MODEL = _resolve_model("FALLBACK_MODEL", "gemini-2.5-flash-lite")
-    LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192"))
+    LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "2500"))
+    GROQ_MAX_INPUT_TOKENS = int(os.getenv("GROQ_MAX_INPUT_TOKENS", "4000"))
+    GROQ_TPM_LIMIT = int(os.getenv("GROQ_TPM_LIMIT", "8000"))
+    MAX_LLM_CALLS = int(os.getenv("MAX_LLM_CALLS", "3"))
+    SEARCH_CAP_BASE = int(os.getenv("SEARCH_CAP_BASE", "5"))
 
     AGENT_TIMEOUT_SECONDS = float(
         os.getenv("AGENT_TIMEOUT_SECONDS")

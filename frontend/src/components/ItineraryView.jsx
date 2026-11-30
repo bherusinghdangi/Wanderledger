@@ -35,6 +35,15 @@ export function ItineraryView({ itinerary, travelers = 1, byDay = {} }) {
         <div className="itinerary-meta-badges">
           <span className="meta-chip">{days.length} Days</span>
           <span className="meta-chip">Base: {currency}</span>
+          {itinerary.served_by && (
+            <span
+              className={`meta-chip chip-served-by ${itinerary.served_by.failover ? 'chip-failover' : ''}`}
+              title={`Served by ${itinerary.served_by.provider}:${itinerary.served_by.model} (${itinerary.served_by.calls?.length || 1} calls)`}
+            >
+              {itinerary.served_by.provider}:{itinerary.served_by.model}
+              {itinerary.served_by.failover ? ' (failover)' : ''}
+            </span>
+          )}
         </div>
       </div>
 

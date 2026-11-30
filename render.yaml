@@ -19,18 +19,22 @@ services:
         value: http://localhost:5173
       - key: ALLOW_INSECURE_WEBHOOKS
         value: "false"
+      - key: LLM_CHAIN
+        value: groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b,gemini:gemini-3-flash-preview
+      - key: GROQ_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
-      - key: TAVILY_API_KEY
-        sync: false
-      - key: OPENTRIPMAP_API_KEY
-        sync: false
-      - key: LLM_MODEL
-        value: gemini-3-flash-preview
-      - key: FALLBACK_MODEL
-        value: gemini-2.5-flash-lite
       - key: LLM_MAX_OUTPUT_TOKENS
-        value: "8192"
+        value: "2500"
+      - key: GROQ_MAX_INPUT_TOKENS
+        value: "4000"
+      - key: GROQ_TPM_LIMIT
+        value: "8000"
+      - key: MAX_LLM_CALLS
+        value: "3"
+      - key: SEARCH_CAP_BASE
+        value: "5"
       - key: AGENT_TIMEOUT_SECONDS
         value: "120"
       - key: ALLOW_LLM_ESTIMATES

@@ -16,6 +16,7 @@ class TripRequest(BaseModel):
     travelers: int = Field(..., ge=1, le=20, description="Number of travelers (1 to 20)")
     interests: List[str] = Field(default_factory=list, description="Traveler interests")
     style: Literal["budget", "mid", "luxury"] = Field(..., description="Travel style")
+    trip_type: Literal["round_trip", "one_way"] = Field(default="round_trip", description="Flight trip type")
 
     @field_validator("currency", mode="before")
     @classmethod

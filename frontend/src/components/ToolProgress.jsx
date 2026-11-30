@@ -13,10 +13,10 @@ import {
 } from 'lucide-react';
 
 const TOOL_META = {
-  get_weather: { label: 'Weather Forecast', icon: CloudSun },
-  search_places: { label: 'Place Discovery', icon: MapPin },
-  search_prices: { label: 'Live Price Research', icon: Search },
-  submit_itinerary: { label: 'Verification & Budgeting', icon: ClipboardCheck },
+  get_weather: { label: 'Collecting live data', icon: CloudSun },
+  search_places: { label: 'Collecting live data', icon: MapPin },
+  search_prices: { label: 'Searching prices', icon: Search },
+  submit_itinerary: { label: 'Drafting itinerary', icon: ClipboardCheck },
 };
 
 export function ToolProgress({ events = [], isStreaming = false, hasFinalResult = false, currency = '' }) {
@@ -83,6 +83,7 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
         id: ev.id || `start-${idx}`,
         tool: ev.tool,
         args: ev.args,
+        stage: ev.stage || (TOOL_META[ev.tool]?.label || ev.tool),
         startTime: ev.timestamp,
         status: 'running',
         durationMs: null,
@@ -103,6 +104,7 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
         timeline.push({
           id: ev.id || `end-${idx}`,
           tool: ev.tool,
+          stage: ev.stage || (TOOL_META[ev.tool]?.label || ev.tool),
           status: 'completed',
           result: ev.result,
         });
@@ -111,6 +113,7 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
       timeline.push({
         id: ev.id || `replan-${idx}`,
         isReplan: true,
+        stage: 'Revising for budget',
         replan_count: ev.replan_count,
         over_by: ev.over_by,
         instruction: ev.instruction,
@@ -129,9 +132,13 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
             <span className="live-pill">
               <span className="live-dot" /> Live Trace
             </span>
-          ) : (
+          ) : hasFinalResult ? (
             <span className="done-pill">
               <CheckCircle2 size={13} className="text-success" /> Trace Completed
+            </span>
+          ) : (
+            <span className="failed-pill">
+              <XCircle size={13} className="text-danger" /> Trace failed
             </span>
           )}
           <span className="summary-text">
@@ -185,7 +192,7 @@ export function ToolProgress({ events = [], isStreaming = false, hasFinalResult 
                 </div>
                 <div className="timeline-body">
                   <div className="timeline-head">
-                    <span className="timeline-label">{meta.label}</span>
+                    <span className="timeline-label">{item.stage || meta.label}</span>
                     <span className="timeline-status">
                       {item.status === 'running' ? (
                         <span className="status-running">
