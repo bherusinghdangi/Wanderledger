@@ -45,13 +45,46 @@ def _extract_tool_call_extra(tc: Any) -> Any:
     """Extracts provider-specific extra_content (e.g., Gemini thought_signature) if present."""
     if isinstance(tc, dict):
         extra = tc.get("extra_content")
+        if extra is None and tc.get("thought_signature"):
+            extra = {"thought_signature": tc.get("thought_signature")}
     else:
         extra = getattr(tc, "extra_content", None)
         if extra is None:
             model_extra = getattr(tc, "model_extra", None)
             if isinstance(model_extra, dict):
                 extra = model_extra.get("extra_content")
+                if extra is None and model_extra.get("thought_signature"):
+                    extra = {"thought_signature": model_extra.get("thought_signature")}
+        if extra is None:
+            sig = getattr(tc, "thought_signature", None)
+            if sig:
+                extra = {"thought_signature": sig}
     return extra if isinstance(extra, dict) else None
+
+
+def _extract_thought_signature(tc: Any) -> Optional[str]:
+    """Finds thought_signature in tc, tc.function, model_extra, or extra_content."""
+    for obj in [tc, getattr(tc, "function", None) if not isinstance(tc, dict) else tc.get("function")]:
+        if obj is None:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("thought_signature"):
+                return str(obj["thought_signature"])
+            extra = obj.get("extra_content")
+            if isinstance(extra, dict) and extra.get("thought_signature"):
+                return str(extra["thought_signature"])
+        else:
+            sig = getattr(obj, "thought_signature", None)
+            if sig:
+                return str(sig)
+            model_extra = getattr(obj, "model_extra", None)
+            if isinstance(model_extra, dict):
+                if model_extra.get("thought_signature"):
+                    return str(model_extra["thought_signature"])
+                extra = model_extra.get("extra_content")
+                if isinstance(extra, dict) and extra.get("thought_signature"):
+                    return str(extra["thought_signature"])
+    return None
 
 
 def _parse_json_container(val: Any) -> Any:
@@ -160,6 +193,8 @@ def run_agent(
         allow_llm_estimates = bool(getattr(Config, "ALLOW_LLM_ESTIMATES", True))
 
     ctx = run_context if run_context is not None else RunContext()
+    ctx.trip_start = req.start_date
+    ctx.trip_end = req.end_date
     replan_count = 0
     if initial_messages:
         messages: List[Dict[str, Any]] = list(initial_messages)
@@ -209,9 +244,15 @@ def run_agent(
                     "arguments": raw_json_str,
                 },
             }
-            extra_content = _extract_tool_call_extra(tc)
-            if extra_content:
-                tc_entry["extra_content"] = extra_content
+            sig = _extract_thought_signature(tc)
+            if sig:
+                tc_entry["thought_signature"] = sig
+                tc_entry["function"]["thought_signature"] = sig
+                tc_entry["extra_content"] = {"thought_signature": sig}
+            else:
+                extra_content = _extract_tool_call_extra(tc)
+                if extra_content:
+                    tc_entry["extra_content"] = extra_content
             assistant_entry["tool_calls"].append(tc_entry)
         messages.append(assistant_entry)
 
@@ -255,7 +296,7 @@ def run_agent(
                         verification_failures.extend(act_errs)
                     for item in day.items:
                         if item.source == "web":
-                            ev_errs = verify_evidence(item, ctx)
+                            ev_errs = verify_evidence(item, ctx, trip_start=req.start_date, trip_end=req.end_date)
                             verification_failures.extend(ev_errs)
 
                 if verification_failures:

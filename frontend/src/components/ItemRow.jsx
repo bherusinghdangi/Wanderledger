@@ -20,6 +20,15 @@ export function ItemRow({ item, currency = 'USD' }) {
     }
   }
 
+  const basisMap = {
+    specific_dates: { label: 'Price for your dates', className: 'basis-specific' },
+    lowest_any_date: { label: 'Lowest fare seen (any date)', className: 'basis-lowest' },
+    typical: { label: 'Typical price', className: 'basis-typical' },
+    unknown: { label: 'Basis not stated', className: 'basis-unknown' },
+  };
+  const basisInfo = basisMap[item.price_basis] || basisMap.unknown;
+  const isDateSpecific = item.price_basis === 'specific_dates';
+
   return (
     <div className="item-row">
       <div className="item-row-main">
@@ -34,15 +43,26 @@ export function ItemRow({ item, currency = 'USD' }) {
           </span>
           <span className="item-unit">
             /{item.quantity} {item.unit_label}
-            {item.per_traveler && ' (per traveler)'}
+            {item.per_traveler ? ' (per traveler)' : ' (traveler basis unspecified)'}
           </span>
         </div>
       </div>
 
       <div className="item-badge-row">
-        {isWeb && <Badge variant="verified" />}
+        {isWeb && <Badge variant="verified" label="Source-cited" />}
         {isApi && <Badge variant="live" />}
         {isEstimate && <Badge variant="estimate" />}
+
+        {/* Basis Chip */}
+        <span className={`basis-chip ${basisInfo.className}`}>
+          {basisInfo.label}
+        </span>
+
+        {item.category === 'flight' && item.trip_type && (
+          <span className="basis-chip basis-triptype">
+            {item.trip_type === 'round_trip' ? 'Round-trip' : item.trip_type === 'one_way' ? 'One-way' : 'Trip type unknown'}
+          </span>
+        )}
 
         {isWeb && item.evidence && (
           <div className="web-evidence-actions">
@@ -71,6 +91,12 @@ export function ItemRow({ item, currency = 'USD' }) {
           </div>
         )}
       </div>
+
+      {!isDateSpecific && (
+        <div className="indicative-source-notice">
+          Indicative price from {hostname || 'the source'}. Check the source for your dates.
+        </div>
+      )}
 
       {showQuote && item.evidence?.quote && (
         <div className="why-price-panel">

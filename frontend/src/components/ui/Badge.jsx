@@ -9,7 +9,7 @@ export function Badge({ variant = 'verified', label, children, className = '' })
   switch (variant) {
     case 'verified':
       icon = <CheckCircle2 className="badge-icon" size={14} aria-hidden="true" />;
-      defaultLabel = 'Verified (web)';
+      defaultLabel = 'Source-cited';
       badgeClass = 'badge-success';
       break;
     case 'live':

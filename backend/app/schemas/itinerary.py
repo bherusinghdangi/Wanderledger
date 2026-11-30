@@ -34,6 +34,34 @@ class CostItem(BaseModel):
     currency: str = Field(..., min_length=3, max_length=3, description="3-letter currency code")
     source: Literal["web", "llm_estimate"] = Field(..., description="Source of price")
     evidence: Optional[Evidence] = Field(default=None, description="Citation evidence")
+    price_basis: Literal["specific_dates", "lowest_any_date", "typical", "unknown"] = Field(
+        default="unknown",
+        description="Basis of the price quote: specific_dates, lowest_any_date, typical, or unknown",
+    )
+    trip_type: Optional[Literal["round_trip", "one_way", "unknown"]] = Field(
+        default=None,
+        description="Trip type for flights ('round_trip', 'one_way', 'unknown'), flights only",
+    )
+
+    @field_validator("price_basis", mode="before")
+    @classmethod
+    def validate_price_basis(cls, v: Any) -> str:
+        if not v:
+            return "unknown"
+        s = str(v).strip().lower().replace("-", "_")
+        if s in ("specific_dates", "lowest_any_date", "typical", "unknown"):
+            return s
+        return "unknown"
+
+    @field_validator("trip_type", mode="before")
+    @classmethod
+    def validate_trip_type(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().lower().replace("-", "_")
+        if s in ("round_trip", "one_way", "unknown"):
+            return s
+        return "unknown"
 
     @field_validator("currency", mode="before")
     @classmethod

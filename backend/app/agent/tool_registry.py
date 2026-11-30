@@ -112,6 +112,21 @@ SUBMIT_ITINERARY_SCHEMA: Dict[str, Any] = {
                                             "enum": ["web", "llm_estimate"],
                                             "description": "Price source: 'web' or 'llm_estimate'",
                                         },
+                                        "price_basis": {
+                                            "type": "string",
+                                            "enum": [
+                                                "specific_dates",
+                                                "lowest_any_date",
+                                                "typical",
+                                                "unknown",
+                                            ],
+                                            "description": "Basis of the quote: 'specific_dates' (only if quote mentions a date in trip date range and no indicative words like 'from' or 'typical'), 'lowest_any_date', 'typical', or 'unknown'",
+                                        },
+                                        "trip_type": {
+                                            "type": "string",
+                                            "enum": ["round_trip", "one_way", "unknown"],
+                                            "description": "Flight trip type ('round_trip', 'one_way', 'unknown'), flights only",
+                                        },
                                         "evidence": {
                                             "type": "object",
                                             "description": "Citation evidence (required if source='web')",

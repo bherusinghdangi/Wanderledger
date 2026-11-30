@@ -8,6 +8,9 @@ export function BudgetSummary({ summary, verdict, currency = 'USD', budget }) {
   const totalNum = parseFloat(summary.total || 0);
   const verifiedNum = parseFloat(summary.verified_total || 0);
   const estimatedNum = parseFloat(summary.estimated_total || 0);
+  const dateSpecificNum = parseFloat(summary.date_specific_total || 0);
+  const indicativeNum = parseFloat(summary.indicative_total || 0);
+  const indicativeCount = Number(summary.indicative_count || 0);
   const budgetNum = parseFloat(budget || 0);
 
   const pricedCount = Number(summary.priced_count || 0);
@@ -59,6 +62,14 @@ export function BudgetSummary({ summary, verdict, currency = 'USD', budget }) {
         </div>
       </div>
 
+      {/* Summary Banner for Indicative Prices */}
+      {indicativeCount > 0 && (
+        <div className="indicative-summary-banner">
+          <AlertTriangle size={15} className="icon-warning" />
+          <span>Includes {indicativeCount} indicative price{indicativeCount > 1 ? 's' : ''} that {indicativeCount > 1 ? 'are' : 'is'} not quotes for your dates.</span>
+        </div>
+      )}
+
       {budgetNum > 0 && (
         <div className="budget-progress-section">
           <div className="progress-labels">
@@ -90,14 +101,30 @@ export function BudgetSummary({ summary, verdict, currency = 'USD', budget }) {
         </div>
       )}
 
+      {/* Coverage Notes */}
+      {summary.coverage_notes && summary.coverage_notes.length > 0 && (
+        <div className="coverage-notes-list">
+          {summary.coverage_notes.map((note, idx) => (
+            <div key={idx} className="coverage-note-item">
+              <Info size={13} className="text-cerulean" />
+              <span>{note}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="summary-stats-grid">
         <div className="stat-col">
-          <span className="stat-sub">Verified (web)</span>
-          <span className="stat-val text-success">{formatMoney(verifiedNum)}</span>
+          <span className="stat-sub">For Your Dates</span>
+          <span className="stat-val text-success">{formatMoney(dateSpecificNum)}</span>
         </div>
         <div className="stat-col">
-          <span className="stat-sub">AI Estimates</span>
-          <span className="stat-val text-warning">{formatMoney(estimatedNum)}</span>
+          <span className="stat-sub">Indicative Total</span>
+          <span className="stat-val text-warning">{formatMoney(indicativeNum)}</span>
+        </div>
+        <div className="stat-col">
+          <span className="stat-sub">Source-cited</span>
+          <span className="stat-val">{formatMoney(verifiedNum)}</span>
         </div>
         <div className="stat-col">
           <span className="stat-sub">Quote Coverage</span>

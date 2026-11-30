@@ -217,3 +217,36 @@ def test_activity_and_day_schema():
     assert day.day == 1
     assert len(day.activities) == 1
     assert day.activities[0].slot == "morning"
+
+
+def test_cost_item_price_basis_and_trip_type():
+    # Defaults to unknown for price_basis and None for trip_type
+    item = CostItem(
+        name="Tour Ticket",
+        category=Category.ACTIVITY,
+        unit_price=Decimal("40.00"),
+        quantity=Decimal("1"),
+        unit_label="ticket",
+        per_traveler=True,
+        currency="USD",
+        source="llm_estimate",
+    )
+    assert item.price_basis == "unknown"
+    assert item.trip_type is None
+
+    # Normalizes price_basis and trip_type
+    flight_item = CostItem(
+        name="Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("500.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="lowest-any-date",  # normalizes to lowest_any_date
+        trip_type="round-trip",          # normalizes to round_trip
+        evidence=Evidence(url="https://flight.com", quote="round trip 500 USD per person"),
+    )
+    assert flight_item.price_basis == "lowest_any_date"
+    assert flight_item.trip_type == "round_trip"

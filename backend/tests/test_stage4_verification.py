@@ -254,3 +254,259 @@ def test_glued_currency_text_in_quote():
     assert match_price_in_quote("Round-trip fare 499USD nonstop", Decimal("499.00"))
     # Partial digit substrings must still fail
     assert not match_price_in_quote("Fare 1499USD", Decimal("499"))
+
+
+# ==================== HONEST PRICE LABEL & VERIFICATION TESTS ====================
+
+@pytest.fixture
+def price_rules_context():
+    """Mock context populated with mock pricing snippets for price rules."""
+    ctx = RunContext(trip_start="2026-12-03", trip_end="2026-12-12")
+    ctx.record_tool_result("search_prices", [
+        {
+            "url": "https://flights.example.com/paris",
+            "content": (
+                "Flights starting from $450 lowest fare seen. "
+                "Non-stop round trip flight departing Dec 5 is $600 per traveler. "
+                "One-way return fare is $300 per person. "
+                "Typical average fare is $550 across all airlines. "
+                "December 25 winter flight is $700 per adult."
+            ),
+        },
+        {
+            "url": "https://hotels.example.com/paris",
+            "content": (
+                "Hotel rooms from $120. "
+                "Confirmed booking for Dec 4 to Dec 8: $200 per night per person. "
+                "Standard room rate is $180 per night total package."
+            ),
+        },
+    ])
+    return ctx
+
+
+@pytest.mark.parametrize("word", ["from", "starting", "cheapest", "lowest", "average", "typical"])
+def test_price_basis_indicative_words_rejected_for_specific_dates(word):
+    """If quote contains indicative terms, price_basis CANNOT be 'specific_dates'."""
+    quote_text = f"Fares {word} $350 for travel on Dec 5"
+    ctx = RunContext(trip_start="2026-12-03", trip_end="2026-12-12")
+    ctx.record_tool_result("search_prices", [{"url": "https://test.com", "content": quote_text}])
+
+    item = CostItem(
+        name="Indicative flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("350.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="specific_dates",  # INVALID with indicative word
+        evidence=Evidence(url="https://test.com", quote=quote_text),
+    )
+    failures = verify_evidence(item, ctx)
+    assert any("contains indicative wording" in f for f in failures)
+
+
+def test_price_basis_indicative_words_accepted_for_non_specific_dates(price_rules_context):
+    """If quote contains indicative terms and price_basis is 'lowest_any_date' or 'typical', it accepts."""
+    item = CostItem(
+        name="Paris Flight lowest",
+        category=Category.FLIGHT,
+        unit_price=Decimal("450.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="Flights starting from $450 lowest fare seen.",
+        ),
+    )
+    failures = verify_evidence(item, price_rules_context)
+    assert failures == []
+
+
+def test_price_basis_specific_dates_requires_date_in_range(price_rules_context):
+    """price_basis='specific_dates' requires date within trip dates (2026-12-03 to 2026-12-12)."""
+    # Accept case: Quote has "Dec 5" which is inside 2026-12-03 to 2026-12-12
+    valid_item = CostItem(
+        name="Paris Dec 5 Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("600.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="specific_dates",
+        trip_type="round_trip",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="Non-stop round trip flight departing Dec 5 is $600 per traveler.",
+        ),
+    )
+    assert verify_evidence(valid_item, price_rules_context) == []
+
+    # Reject case: Quote has "December 25" which is outside 2026-12-03 to 2026-12-12
+    out_of_range_item = CostItem(
+        name="Paris Dec 25 Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("700.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="specific_dates",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="December 25 winter flight is $700 per adult.",
+        ),
+    )
+    failures = verify_evidence(out_of_range_item, price_rules_context)
+    assert any("does not contain a date inside the trip's date range" in f for f in failures)
+
+
+def test_flight_trip_type_round_trip_accept_and_reject(price_rules_context):
+    """trip_type 'round_trip' requires 'round trip', 'round-trip' or 'return'."""
+    # Accept: contains "round trip"
+    accept_item = CostItem(
+        name="Round trip flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("600.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="specific_dates",
+        trip_type="round_trip",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="Non-stop round trip flight departing Dec 5 is $600 per traveler.",
+        ),
+    )
+    assert verify_evidence(accept_item, price_rules_context) == []
+
+    # Reject: quote does not contain round trip / return
+    reject_item = CostItem(
+        name="Paris Flight without round trip wording",
+        category=Category.FLIGHT,
+        unit_price=Decimal("450.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        trip_type="round_trip",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="Flights starting from $450 lowest fare seen.",
+        ),
+    )
+    failures = verify_evidence(reject_item, price_rules_context)
+    assert any("has trip_type='round_trip', but quote does not contain 'round trip', 'round-trip', or 'return'" in f for f in failures)
+
+
+def test_flight_trip_type_one_way_accept_and_reject(price_rules_context):
+    """trip_type 'one_way' requires 'one way' or 'one-way'."""
+    # Accept: contains "One-way"
+    accept_item = CostItem(
+        name="One-way flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("300.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        trip_type="one_way",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="One-way return fare is $300 per person.",
+        ),
+    )
+    assert verify_evidence(accept_item, price_rules_context) == []
+
+    # Reject: quote lacks 'one way' or 'one-way'
+    reject_item = CostItem(
+        name="Missing one way wording",
+        category=Category.FLIGHT,
+        unit_price=Decimal("450.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        trip_type="one_way",
+        evidence=Evidence(
+            url="https://flights.example.com/paris",
+            quote="Flights starting from $450 lowest fare seen.",
+        ),
+    )
+    failures = verify_evidence(reject_item, price_rules_context)
+    assert any("has trip_type='one_way', but quote does not contain 'one way' or 'one-way'" in f for f in failures)
+
+
+def test_per_traveler_accept_and_reject(price_rules_context):
+    """per_traveler=True only if quote contains 'per person', 'per traveler', or 'per adult'."""
+    # Accept: contains "per person"
+    accept_item = CostItem(
+        name="Hotel per person",
+        category=Category.LODGING,
+        unit_price=Decimal("200.00"),
+        quantity=Decimal("1"),
+        unit_label="night",
+        per_traveler=True,
+        currency="USD",
+        source="web",
+        price_basis="specific_dates",
+        evidence=Evidence(
+            url="https://hotels.example.com/paris",
+            quote="Confirmed booking for Dec 4 to Dec 8: $200 per night per person.",
+        ),
+    )
+    assert verify_evidence(accept_item, price_rules_context) == []
+
+    # Reject: per_traveler=True but quote says "$180 per night total package"
+    reject_item = CostItem(
+        name="Hotel package",
+        category=Category.LODGING,
+        unit_price=Decimal("180.00"),
+        quantity=Decimal("1"),
+        unit_label="night",
+        per_traveler=True,  # VIOLATION: quote does not state per person/traveler/adult
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(
+            url="https://hotels.example.com/paris",
+            quote="Standard room rate is $180 per night total package.",
+        ),
+    )
+    failures = verify_evidence(reject_item, price_rules_context)
+    assert any("has per_traveler=True, but quote does not contain 'per person', 'per traveler', or 'per adult'" in f for f in failures)
+
+    # Accept: per_traveler=False when quote does not specify per person
+    accept_unspecified = CostItem(
+        name="Hotel package unspecified traveler basis",
+        category=Category.LODGING,
+        unit_price=Decimal("180.00"),
+        quantity=Decimal("1"),
+        unit_label="night",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(
+            url="https://hotels.example.com/paris",
+            quote="Standard room rate is $180 per night total package.",
+        ),
+    )
+    assert verify_evidence(accept_unspecified, price_rules_context) == []

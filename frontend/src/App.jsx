@@ -164,7 +164,7 @@ export default function App() {
                   Plan your journey with verified quotes &amp; live weather.
                 </h1>
                 <p className="hero-sentence">
-                  Every attraction, forecast, and hotel rate is queried live from OpenTripMap, Open-Meteo, and web sources—guaranteeing deterministic budget math with zero fabricated prices.
+                  Prices appear only when found in a cited source and are labeled by what they represent. Anything else is marked 'Price not found'.
                 </p>
                 <div className="hero-arrow-cue">
                   <span className="arrow-text">Fill out the parameters on the left to begin</span>

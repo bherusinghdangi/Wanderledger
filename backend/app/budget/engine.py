@@ -108,15 +108,22 @@ def summarize(itinerary: Itinerary, rates: Dict[str, Any], travelers: int) -> Su
     """Summarizes an itinerary's expenditures:
     - verified_total: web items with evidence
     - estimated_total: llm_estimate items
-    - total: verified_total + estimated_total
+    - date_specific_total: items confirmed for specific travel dates
+    - indicative_total: items with lowest_any_date, typical, or unknown basis
+    - total: date_specific_total + indicative_total
     - by_category: mapping of category name -> Decimal total
     - by_day: mapping of day index -> Decimal total
     - priced_count: count of CostItems
     - unpriced_count: count of Unpriced items (excluded from totals)
     - coverage_pct: percentage of items priced
+    - coverage_notes: notes explaining quote specificity and unpriced items
     """
     verified_total = Decimal("0.00")
     estimated_total = Decimal("0.00")
+    date_specific_total = Decimal("0.00")
+    indicative_total = Decimal("0.00")
+    date_specific_count = 0
+    indicative_count = 0
 
     by_category = {cat.value: Decimal("0.00") for cat in Category}
     by_day: Dict[int, Decimal] = {}
@@ -136,6 +143,13 @@ def summarize(itinerary: Itinerary, rates: Dict[str, Any], travelers: int) -> Su
             elif item.source == "llm_estimate":
                 estimated_total += base_amt
 
+            if getattr(item, "price_basis", None) == "specific_dates":
+                date_specific_total += base_amt
+                date_specific_count += 1
+            else:
+                indicative_total += base_amt
+                indicative_count += 1
+
             cat_key = item.category.value if hasattr(item.category, "value") else str(item.category)
             by_category[cat_key] = by_category.get(cat_key, Decimal("0.00")) + base_amt
 
@@ -146,7 +160,9 @@ def summarize(itinerary: Itinerary, rates: Dict[str, Any], travelers: int) -> Su
 
     verified_total = verified_total.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
     estimated_total = estimated_total.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-    total = (verified_total + estimated_total).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    date_specific_total = date_specific_total.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    indicative_total = indicative_total.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    total = (date_specific_total + indicative_total).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
     total_items = priced_count + unpriced_count
     if total_items > 0:
@@ -156,9 +172,28 @@ def summarize(itinerary: Itinerary, rates: Dict[str, Any], travelers: int) -> Su
     else:
         coverage_pct = Decimal("0.00")
 
+    coverage_notes: list[str] = []
+    if indicative_count > 0:
+        coverage_notes.append(
+            f"Includes {indicative_count} indicative price{'s' if indicative_count != 1 else ''} that {'are' if indicative_count != 1 else 'is'} not quotes for your dates."
+        )
+    if unpriced_count > 0:
+        coverage_notes.append(
+            f"{unpriced_count} expenditure{'s' if unpriced_count != 1 else ''} could not be priced from sources."
+        )
+    if date_specific_count > 0:
+        coverage_notes.append(
+            f"{date_specific_count} price{'s' if date_specific_count != 1 else ''} confirmed for your specific travel dates."
+        )
+
     return SummaryResult(
         verified_total=verified_total,
         estimated_total=estimated_total,
+        date_specific_total=date_specific_total,
+        indicative_total=indicative_total,
+        date_specific_count=date_specific_count,
+        indicative_count=indicative_count,
+        coverage_notes=coverage_notes,
         total=total,
         by_category=by_category,
         by_day=by_day,

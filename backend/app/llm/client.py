@@ -21,6 +21,36 @@ def _create_openai_client(api_key: str, base_url: str) -> OpenAI:
     )
 
 
+def _sanitize_messages_for_provider(messages: List[Dict[str, Any]], provider_id: str) -> List[Dict[str, Any]]:
+    """Gemini requires thought_signature/extra_content; strict providers (Groq/NVIDIA) reject extra fields."""
+    if provider_id == "gemini":
+        return messages
+
+    sanitized = []
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls"):
+            clean_msg = dict(msg)
+            clean_tcs = []
+            for tc in msg["tool_calls"]:
+                if isinstance(tc, dict):
+                    clean_tc = {
+                        "id": tc.get("id"),
+                        "type": tc.get("type", "function"),
+                        "function": {
+                            "name": tc.get("function", {}).get("name") if isinstance(tc.get("function"), dict) else getattr(tc.get("function"), "name", ""),
+                            "arguments": tc.get("function", {}).get("arguments", "{}") if isinstance(tc.get("function"), dict) else getattr(tc.get("function"), "arguments", "{}"),
+                        },
+                    }
+                    clean_tcs.append(clean_tc)
+                else:
+                    clean_tcs.append(tc)
+            clean_msg["tool_calls"] = clean_tcs
+            sanitized.append(clean_msg)
+        else:
+            sanitized.append(msg)
+    return sanitized
+
+
 def chat(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,
@@ -104,7 +134,7 @@ def chat(
         for current_model in candidate_models:
             call_kwargs: Dict[str, Any] = {
                 "model": current_model,
-                "messages": messages,
+                "messages": _sanitize_messages_for_provider(messages, provider["id"]),
             }
             if tools:
                 call_kwargs["tools"] = tools

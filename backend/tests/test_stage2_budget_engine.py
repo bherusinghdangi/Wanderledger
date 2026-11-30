@@ -245,3 +245,86 @@ def test_estimates_kept_separate_from_verified():
     assert summary.total == Decimal("380.00")
     assert summary.by_category["lodging"] == Decimal("300.00")
     assert summary.by_category["food"] == Decimal("80.00")
+
+
+def test_date_specific_and_indicative_totals():
+    """Verifies date_specific_total and indicative_total breakdown and coverage notes."""
+    itinerary = Itinerary(
+        destination="Tokyo",
+        currency="USD",
+        days=[
+            Day(
+                day=1,
+                items=[
+                    # 1. Date-specific item
+                    CostItem(
+                        name="Tokyo Hotel Dec 5-8",
+                        category=Category.LODGING,
+                        unit_price=Decimal("150.00"),
+                        quantity=Decimal("3"),  # 450.00
+                        unit_label="nights",
+                        per_traveler=False,
+                        currency="USD",
+                        source="web",
+                        price_basis="specific_dates",
+                        evidence=Evidence(
+                            url="https://tokyohotel.com",
+                            quote="Confirmed rate Dec 5 to 8: $150 per night",
+                        ),
+                    ),
+                    # 2. Indicative item (lowest_any_date)
+                    CostItem(
+                        name="Flight lowest fare seen",
+                        category=Category.FLIGHT,
+                        unit_price=Decimal("500.00"),
+                        quantity=Decimal("1"),  # 500.00
+                        unit_label="flight",
+                        per_traveler=False,
+                        currency="USD",
+                        source="web",
+                        price_basis="lowest_any_date",
+                        trip_type="round_trip",
+                        evidence=Evidence(
+                            url="https://flights.com",
+                            quote="Fares starting from $500 round trip",
+                        ),
+                    ),
+                    # 3. Indicative item (typical / estimate)
+                    CostItem(
+                        name="Estimated Daily Dining",
+                        category=Category.FOOD,
+                        unit_price=Decimal("50.00"),
+                        quantity=Decimal("3"),  # 150.00
+                        unit_label="days",
+                        per_traveler=False,
+                        currency="USD",
+                        source="llm_estimate",
+                        price_basis="typical",
+                    ),
+                ],
+            )
+        ],
+        unpriced=[
+            Unpriced(name="Subway Metro Pass", category=Category.TRANSPORT, reason="Variable fares"),
+        ],
+    )
+
+    summary = summarize(itinerary, rates={}, travelers=1)
+
+    # Date specific: Hotel 450.00
+    assert summary.date_specific_total == Decimal("450.00")
+    assert summary.date_specific_count == 1
+
+    # Indicative: Flight (500.00) + Food (150.00) = 650.00
+    assert summary.indicative_total == Decimal("650.00")
+    assert summary.indicative_count == 2
+
+    # Both included in total
+    assert summary.total == Decimal("1100.00")
+    assert summary.total == summary.date_specific_total + summary.indicative_total
+
+    # Coverage notes check
+    assert len(summary.coverage_notes) >= 2
+    assert any("Includes 2 indicative prices that are not quotes for your dates." in note for note in summary.coverage_notes)
+    assert any("1 expenditure could not be priced from sources." in note for note in summary.coverage_notes)
+    assert any("1 price confirmed for your specific travel dates." in note for note in summary.coverage_notes)
