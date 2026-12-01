@@ -43,7 +43,7 @@ def sample_context():
     ctx.record_tool_result("search_prices", [
         {
             "title": "Hotel Paris Deals",
-            "url": "https://hotels.example.com/paris-center",
+            "url": "https://www.booking.com/paris-center",
             "content": (
                 "Welcome to Hotel Paris Center! Standard double rooms are available for "
                 "$1,299.00 for the full package, or European rate of 1.299,00 EUR. "
@@ -74,7 +74,7 @@ def test_quote_not_in_results(sample_context):
         currency="USD",
         source="web",
         evidence=Evidence(
-            url="https://hotels.example.com/paris-center",
+            url="https://www.booking.com/paris-center",
             quote="Fabricated quote with price 1299 but text not in content",
         ),
     )
@@ -159,7 +159,7 @@ def test_whitespace_and_case_variants(sample_context):
         currency="USD",
         source="web",
         evidence=Evidence(
-            url="https://hotels.example.com/paris-center",
+            url="https://www.booking.com/paris-center",
             quote="standard double rooms are available for $1,299.00 for the full package",
         ),
     )
@@ -264,7 +264,7 @@ def price_rules_context():
     ctx = RunContext(trip_start="2026-12-03", trip_end="2026-12-12")
     ctx.record_tool_result("search_prices", [
         {
-            "url": "https://flights.example.com/paris",
+            "url": "https://us.trip.com/paris",
             "content": (
                 "Flights starting from $450 lowest fare seen. "
                 "Non-stop round trip flight departing Dec 5 is $600 per traveler. "
@@ -274,7 +274,7 @@ def price_rules_context():
             ),
         },
         {
-            "url": "https://hotels.example.com/paris",
+            "url": "https://www.booking.com/paris",
             "content": (
                 "Hotel rooms from $120. "
                 "Confirmed booking for Dec 4 to Dec 8: $200 per night per person. "
@@ -321,7 +321,7 @@ def test_price_basis_indicative_words_accepted_for_non_specific_dates(price_rule
         source="web",
         price_basis="lowest_any_date",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="Flights starting from $450 lowest fare seen.",
         ),
     )
@@ -344,7 +344,7 @@ def test_price_basis_specific_dates_requires_date_in_range(price_rules_context):
         price_basis="specific_dates",
         trip_type="round_trip",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="Non-stop round trip flight departing Dec 5 is $600 per traveler.",
         ),
     )
@@ -362,7 +362,7 @@ def test_price_basis_specific_dates_requires_date_in_range(price_rules_context):
         source="web",
         price_basis="specific_dates",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="December 25 winter flight is $700 per adult.",
         ),
     )
@@ -385,7 +385,7 @@ def test_flight_trip_type_round_trip_accept_and_reject(price_rules_context):
         price_basis="specific_dates",
         trip_type="round_trip",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="Non-stop round trip flight departing Dec 5 is $600 per traveler.",
         ),
     )
@@ -404,7 +404,7 @@ def test_flight_trip_type_round_trip_accept_and_reject(price_rules_context):
         price_basis="lowest_any_date",
         trip_type="round_trip",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="Flights starting from $450 lowest fare seen.",
         ),
     )
@@ -427,7 +427,7 @@ def test_flight_trip_type_one_way_accept_and_reject(price_rules_context):
         price_basis="lowest_any_date",
         trip_type="one_way",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="One-way return fare is $300 per person.",
         ),
     )
@@ -446,7 +446,7 @@ def test_flight_trip_type_one_way_accept_and_reject(price_rules_context):
         price_basis="lowest_any_date",
         trip_type="one_way",
         evidence=Evidence(
-            url="https://flights.example.com/paris",
+            url="https://us.trip.com/paris",
             quote="Flights starting from $450 lowest fare seen.",
         ),
     )
@@ -468,7 +468,7 @@ def test_per_traveler_accept_and_reject(price_rules_context):
         source="web",
         price_basis="specific_dates",
         evidence=Evidence(
-            url="https://hotels.example.com/paris",
+            url="https://www.booking.com/paris",
             quote="Confirmed booking for Dec 4 to Dec 8: $200 per night per person.",
         ),
     )
@@ -486,7 +486,7 @@ def test_per_traveler_accept_and_reject(price_rules_context):
         source="web",
         price_basis="lowest_any_date",
         evidence=Evidence(
-            url="https://hotels.example.com/paris",
+            url="https://www.booking.com/paris",
             quote="Standard room rate is $180 per night total package.",
         ),
     )
@@ -505,8 +505,142 @@ def test_per_traveler_accept_and_reject(price_rules_context):
         source="web",
         price_basis="lowest_any_date",
         evidence=Evidence(
-            url="https://hotels.example.com/paris",
+            url="https://www.booking.com/paris",
             quote="Standard room rate is $180 per night total package.",
         ),
     )
     assert verify_evidence(accept_unspecified, price_rules_context) == []
+
+
+# ==================== PRICE SEMANTICS & PLAUSIBILITY TESTS ====================
+
+def test_fee_and_discount_context_rejected():
+    """'75' in 'Pay only ₹75 convenience fee' and 'Save ₹75 on flights' must be rejected."""
+    for quote_text in [
+        "Pay only ₹75 convenience fee",
+        "Save ₹75 on flights",
+    ]:
+        ctx = RunContext(
+            origin_coords=(19.0760, 72.8777),
+            destination_coords=(28.6139, 77.2090),
+            usd_rates={"INR": Decimal("0.012")},
+        )
+        ctx.record_tool_result("search_prices", [{"url": "https://www.makemytrip.com/flights", "content": quote_text}])
+        item = CostItem(
+            name="Mumbai to Delhi Flight",
+            category=Category.FLIGHT,
+            unit_price=Decimal("75.00"),
+            quantity=Decimal("1"),
+            unit_label="flight",
+            per_traveler=False,
+            currency="INR",
+            source="web",
+            price_basis="lowest_any_date",
+            evidence=Evidence(url="https://www.makemytrip.com/flights", quote=quote_text),
+        )
+        failures = verify_evidence(item, ctx)
+        assert any("the number appears as a fee or discount, not a fare" in f for f in failures)
+
+
+def test_substring_number_rejected_and_whole_lakh_and_eu_tokens_parsed():
+    """75 vs ₹7,500 rejected; '1.299,00' and '1,23,456' parse correctly; 'flights from ₹4,299' accepted."""
+    assert not match_price_in_quote("Flight ticket ₹7,500", Decimal("75"))
+    assert not match_price_in_quote("Flight ticket ₹1,750", Decimal("75"))
+    assert match_price_in_quote("European fare 1.299,00 EUR", Decimal("1299.00"))
+    assert match_price_in_quote("Business class ₹1,23,456 total", Decimal("123456"))
+
+    quote = "flights from ₹4,299"
+    ctx = RunContext(
+        origin_coords=(19.0760, 72.8777),
+        destination_coords=(28.6139, 77.2090),
+        usd_rates={"INR": Decimal("0.012")},
+    )
+    ctx.record_tool_result("search_prices", [{"url": "https://www.makemytrip.com/flights", "content": quote}])
+    item = CostItem(
+        name="Mumbai to Delhi Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("4299.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="INR",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(url="https://www.makemytrip.com/flights", quote=quote),
+    )
+    assert verify_evidence(item, ctx) == []
+
+
+def test_wrong_currency_marker_rejected():
+    """Flight/lodging item with wrong or missing currency marker in quote is rejected."""
+    quote = "Flight fare is $450 total"
+    ctx = RunContext(
+        origin_coords=(19.0760, 72.8777),
+        destination_coords=(28.6139, 77.2090),
+        usd_rates={"INR": Decimal("0.012")},
+    )
+    ctx.record_tool_result("search_prices", [{"url": "https://www.makemytrip.com/flights", "content": quote}])
+    item = CostItem(
+        name="Mumbai to Delhi Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("450.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="INR",  # Quote says $450, NOT INR
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(url="https://www.makemytrip.com/flights", quote=quote),
+    )
+    failures = verify_evidence(item, ctx)
+    assert any("price has no currency marker in the quote" in f for f in failures)
+
+
+def test_flight_implausibly_low_fare_rejected_with_distance_and_amount():
+    """Implausibly low flight fare is rejected using computed great-circle distance."""
+    # Mumbai (19.0760, 72.8777) -> Delhi (28.6139, 77.2090) ~ 1148 km -> min ~$9.18 USD
+    # INR 75 * 0.012 = $0.90 USD < $9.18 USD
+    quote = "Special airfare ₹75"
+    ctx = RunContext(
+        origin_coords=(19.0760, 72.8777),
+        destination_coords=(28.6139, 77.2090),
+        usd_rates={"INR": Decimal("0.012")},
+    )
+    ctx.record_tool_result("search_prices", [{"url": "https://www.makemytrip.com/flights", "content": quote}])
+    item = CostItem(
+        name="Mumbai to Delhi Flight",
+        category=Category.FLIGHT,
+        unit_price=Decimal("75.00"),
+        quantity=Decimal("1"),
+        unit_label="flight",
+        per_traveler=False,
+        currency="INR",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(url="https://www.makemytrip.com/flights", quote=quote),
+    )
+    failures = verify_evidence(item, ctx)
+    assert len(failures) == 1
+    assert "1148 km" in failures[0] or "km" in failures[0]
+    assert "$0.90" in failures[0]
+
+
+def test_lodging_floor_rejected():
+    """Lodging under LODGING_MIN_USD_PER_NIGHT (default $3 USD) is rejected."""
+    quote = "Hostel bed for $2 per night"
+    ctx = RunContext()
+    ctx.record_tool_result("search_prices", [{"url": "https://www.booking.com/hotel", "content": quote}])
+    item = CostItem(
+        name="Cheap Hostel",
+        category=Category.LODGING,
+        unit_price=Decimal("2.00"),
+        quantity=Decimal("2"),
+        unit_label="night",
+        per_traveler=False,
+        currency="USD",
+        source="web",
+        price_basis="lowest_any_date",
+        evidence=Evidence(url="https://www.booking.com/hotel", quote=quote),
+    )
+    failures = verify_evidence(item, ctx)
+    assert any("implausibly low" in f for f in failures)

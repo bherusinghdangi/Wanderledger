@@ -1148,6 +1148,13 @@ a:hover {
   font-style: italic;
   line-height: 1.4;
 }
+.quote-highlight {
+  background-color: rgba(212, 168, 83, 0.28);
+  color: inherit;
+  font-weight: 600;
+  padding: 0 3px;
+  border-radius: 3px;
+}
 
 /* Flight and Hotel Cards */
 .flight-hotel-card {

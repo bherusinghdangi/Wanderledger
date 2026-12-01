@@ -157,11 +157,11 @@ def make_mock_dispatch():
             return {
                 "results": [
                     {
-                        "url": "https://hotelparis.com/booking",
+                        "url": "https://www.booking.com/booking",
                         "content": "Double room rate is 100.00 USD per night for travelers.",
                     },
                     {
-                        "url": "https://hotelparis.com/budget",
+                        "url": "https://www.booking.com/budget",
                         "content": "Budget single room rate is 50.00 USD per night.",
                     },
                 ]
@@ -216,7 +216,7 @@ def get_base_itinerary():
                         "currency": "USD",
                         "source": "web",
                         "evidence": {
-                            "url": "https://hotelparis.com/booking",
+                            "url": "https://www.booking.com/booking",
                             "quote": "Double room rate is 100.00 USD per night",
                         },
                     }
@@ -485,7 +485,7 @@ def test_chat_updating_the_stored_trip(app_instance, client):
         "currency": "USD",
         "source": "web",
         "evidence": {
-            "url": "https://hotelparis.com/budget",
+            "url": "https://www.booking.com/budget",
             "quote": "Budget single room rate is 50.00 USD per night.",
         },
     }

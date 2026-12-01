@@ -7,7 +7,9 @@
 ## Key Capabilities
 
 - **Verified Real Places**: Attractions and points of interest are sourced live from **OpenTripMap** with verified `xid` identifiers, names, and coordinates (`lat`, `lon`). Hallucinated or mismatched places are rejected automatically.
-- **Evidence-Backed Pricing**: Live prices are researched via **Tavily Search**. Every `source="web"` item must cite an exact URL returned in the active session and a verbatim quote containing the matching price digits. Unverifiable items are surfaced transparently under **Unpriced Items** (or `llm_estimate` when explicitly allowed) and never silently guessed.
+- **Evidence-Backed Pricing**: Live prices are researched via **Tavily Search**. Every `source="web"` item must cite an exact URL returned in the active session and a verbatim quote containing the matching whole numeric token, non-fee/discount context, and currency marker (for flights/lodging). Unverifiable items are surfaced transparently under **Unpriced Items** (or `llm_estimate` when explicitly allowed) and never silently guessed.
+- **Implausibility Guards**: Configurable sanity limits (not price data) prevent bogus extractions such as small fees or discounts from passing as fares: flights are checked against `FLIGHT_MIN_USD_PER_KM × great_circle_distance_km` (using live geocoder coordinates and Frankfurter USD rates), and lodging is checked against `LODGING_MIN_USD_PER_NIGHT`. If coordinates or rates are unavailable, items are marked `unpriced` with `"plausibility not checked"` rather than guessed.
+- **Source Trust Policy**: Flight and lodging prices are restricted to a configurable allowlist of registrable domains (`backend/app/config/trusted_sources.json`, overridable via `TRUSTED_FLIGHT_DOMAINS` and `TRUSTED_LODGING_DOMAINS`). Both Tavily's `include_domains` parameter and code-level host matching (`host == domain` or `host.endswith("." + domain)`) enforce the allowlist so lookalike domains and unverified aggregators cannot supply flight or lodging prices.
 - **Deterministic FX & Budget Math**: Exchange rates are fetched from **Frankfurter** (`api.frankfurter.dev`), and all day subtotals, category totals, per-traveler multipliers, and remaining/over-budget checks run in pure Python `Decimal` logic (`app/budget/engine.py`).
 - **Autonomous Replanning Loop**: If verified itinerary costs exceed the requested budget, the orchestrator triggers structured `replan` feedback (up to `MAX_REPLANS`) so the agent adjusts flights, lodging, or activities while preserving factual evidence.
 - **Live SSE Streaming & Follow-Up Chat**: Real-time `tool_start`, `tool_end`, `replan`, `final`, and `error` events stream over Server-Sent Events (`@microsoft/fetch-event-source`), with conversation state and tool telemetry persisted for iterative refinements via `/api/chat`.
@@ -111,9 +113,22 @@ Configure these in `.env` / `backend/.env` (for local development) and in Render
 | `MAX_STEPS` | No | `8` | Maximum tool/reasoning iterations per planning request |
 | `MAX_REPLANS` | No | `2` | Maximum automatic budget replanning iterations |
 | `AGENT_TIMEOUT_SECONDS` | No | `120` | Request timeout (seconds) for LLM/agent calls (also accepts `LLM_TIMEOUT_SECONDS`) |
+| `FLIGHT_MIN_USD_PER_KM` | No | `0.008` | Implausibility guard: minimum USD per km for flights (configurable sanity limit, not price data) |
+| `LODGING_MIN_USD_PER_NIGHT` | No | `3` | Implausibility guard: minimum USD per night for lodging (configurable sanity limit, not price data) |
+| `TRUSTED_FLIGHT_DOMAINS` | No | `trusted_sources.json` | Comma-separated registrable domain allowlist override for flights |
+| `TRUSTED_LODGING_DOMAINS` | No | `trusted_sources.json` | Comma-separated registrable domain allowlist override for lodging |
 | `VITE_API_URL` | No | `""` (relative) | Backend base URL for split-origin deploys (e.g. Render backend URL); leave unset for Vite proxy / Vercel Services |
 
 *(Open-Meteo weather and Frankfurter currency APIs require no API keys.)*
+
+---
+
+## Source Trust Policy
+
+Flight and lodging prices are restricted to a configurable allowlist of registrable domains in [`backend/app/config/trusted_sources.json`](backend/app/config/trusted_sources.json), with optional comma-separated environment overrides (`TRUSTED_FLIGHT_DOMAINS` and `TRUSTED_LODGING_DOMAINS`).
+
+- **Host matching**: A source host is trusted only when the normalized hostname (lowercase, port and leading `www.` stripped) equals an allowlisted domain or ends with `.<domain>` (so subdomains like `us.trip.com` are accepted, while lookalikes such as `makemytrip.com.evil.net` or `trrip.com` are rejected).
+- **Search + Fact Pack + Verification**: Flight and lodging queries pass the allowlist to Tavily's `include_domains` parameter (chunked up to 300 domains per request) and filter all returned results in Python using the shared helper. Untrusted flight/lodging items are excluded from the Fact Pack and rejected in verification with `"source host not on the trusted list"`.
 
 ---
 

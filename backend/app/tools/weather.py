@@ -1,7 +1,7 @@
 import datetime
 import math
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 import httpx
 from ..services.cache import cached_tool
 
@@ -101,6 +101,28 @@ def _request_with_retry(method: str, url: str, max_retries: int = 3, **kwargs) -
     if last_exc:
         raise last_exc
     return resp
+
+
+@cached_tool()
+def geocode_city(city: str) -> Optional[Tuple[float, float]]:
+    """Geocodes a city name using Open-Meteo Geocoding API.
+    Returns (latitude, longitude) or None if unavailable. Never guesses.
+    """
+    if not city or not str(city).strip():
+        return None
+    try:
+        geo_resp = _request_with_retry(
+            "GET",
+            GEOCODING_URL,
+            params={"name": str(city).strip(), "count": 1, "language": "en", "format": "json"},
+        )
+        if geo_resp.status_code == 200:
+            results = geo_resp.json().get("results")
+            if results:
+                return float(results[0]["latitude"]), float(results[0]["longitude"])
+    except Exception:
+        pass
+    return None
 
 
 @cached_tool()

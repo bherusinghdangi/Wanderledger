@@ -19,7 +19,11 @@ STRICT CONSTRAINTS:
 2. REAL DATA & HONEST PRICING:
    - Every activity MUST have an `xid` chosen directly from the Fact Pack `places` list. Never invent activities without an xid.
    - For priced items (source="web"), cite `source_id` matching an id in the Fact Pack (e.g. "r1").
-   - `quote`: exact contiguous text substring from that result's content containing the unit_price digits. Max 120 chars.
+   - Flights and lodging MUST ONLY cite Fact Pack price results with `trusted: true`.
+   - `quote`: exact contiguous text substring from that result's content containing the whole unit_price token (never a substring like 75 from 7,500). Max 120 chars.
+   - Never pick numbers from fees, discounts, cashback, coupons, promos, offers, deposits, or refunds.
+   - For flights and lodging, the quote MUST contain a currency symbol/code matching `currency` (e.g. ₹/INR, $/USD, €/EUR, £/GBP).
+   - If no plausible, non-discount, currency-marked quote from a `trusted: true` source exists for a flight or lodging item, put it in `unpriced` with reason `"no trusted-source price found"` instead of guessing.
    - `price_basis`: set to "lowest_any_date", "typical", or "unknown" unless quote explicitly states a date in the trip date range without words like "from", "starting", "cheapest".
    - `trip_type` (flights only): "round_trip" ONLY if quote contains "round trip", "round-trip", or "return"; "one_way" ONLY if "one way" or "one-way"; otherwise ALWAYS set to "unknown".
    - `per_traveler`: true ONLY if quote has "per person", "per traveler", or "per adult". Otherwise ALWAYS false.

@@ -79,11 +79,11 @@ def make_mock_dispatch():
             return {
                 "results": [
                     {
-                        "url": "https://hotelparis.com/deal",
+                        "url": "https://www.booking.com/deal",
                         "content": "Double room rate is 100.00 USD per night for travelers. Or luxury suite 300.00 USD per night.",
                     },
                     {
-                        "url": "https://flights.com/paris",
+                        "url": "https://us.trip.com/paris",
                         "content": "Flights round trip London to Paris 200.00 USD per person.",
                     },
                 ]
@@ -225,20 +225,20 @@ def test_fact_pack_stays_under_groq_max_input_tokens(sample_request):
 def test_source_id_maps_to_the_right_url(sample_request):
     """3. Model cites results by id (e.g. 'r1'); code maps id to URL; ctx.source_map has matching mapping."""
     ctx = RunContext()
-    ctx.source_map["r1"] = "https://hotelparis.com/deal"
-    ctx.web_results["https://hotelparis.com/deal"] = "Double room rate is 100.00 USD per night for travelers."
+    ctx.source_map["r1"] = "https://www.booking.com/deal"
+    ctx.web_results["https://www.booking.com/deal"] = "Double room rate is 100.00 USD per night for travelers."
 
     raw_itinerary = get_base_itinerary_dict(sample_request, source_id="r1")
     mapped = map_source_ids_to_urls(raw_itinerary, ctx)
 
     item = mapped["days"][0]["items"][0]
-    assert item["evidence"]["url"] == "https://hotelparis.com/deal"
+    assert item["evidence"]["url"] == "https://www.booking.com/deal"
 
 
 def test_quote_must_match_stored_truncated_content():
     """4. Verification compares the quote to that same stored truncated content."""
     ctx = RunContext()
-    real_url = "https://test.com/price"
+    real_url = "https://www.booking.com/price"
     ctx.source_map["r1"] = real_url
     stored_trunc = "Standard room rate is $150 per night."
     ctx.web_results[real_url] = stored_trunc
@@ -498,3 +498,82 @@ def test_plan_json_contract_is_unchanged(sample_request):
     assert "model" in sb
     assert "failover" in sb
     assert "calls" in sb
+
+
+def test_missing_coordinates_sets_flight_unpriced_plausibility_not_checked(sample_request):
+    """Missing coordinates must NOT guess: flight is moved to unpriced with 'plausibility not checked'."""
+    plan = get_base_itinerary_dict(sample_request, source_id="r1")
+    plan["days"][0]["items"].append({
+        "name": "London to Paris Flight",
+        "category": "flight",
+        "unit_price": 200.00,
+        "quantity": 1,
+        "unit_label": "flight",
+        "per_traveler": True,
+        "currency": "USD",
+        "source": "web",
+        "source_id": "r2",
+        "price_basis": "lowest_any_date",
+        "trip_type": "round_trip",
+        "evidence": {"quote": "Flights round trip London to Paris 200.00 USD per person."},
+    })
+
+    def mock_llm(**kwargs):
+        return LLMResponse(provider="groq", model="openai/gpt-oss-120b", tool_args=plan)
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=make_mock_dispatch()), \
+         patch("app.agent.orchestrator.geocode_city", return_value=None):
+        events = list(run_agent(sample_request, llm_chat=mock_llm))
+
+    final_data = [e["data"] for e in events if e["type"] == "final"][0]
+    unpriced = final_data["itinerary"].unpriced
+    assert any(u.name == "London to Paris Flight" and u.reason == "plausibility not checked" for u in unpriced)
+
+
+def test_final_attempt_demotes_rejected_item_to_unpriced_with_reason(sample_request):
+    """After final attempt, still-rejected items become unpriced with their specific rejection reason."""
+    bad_plan = get_base_itinerary_dict(sample_request, source_id="r1")
+    bad_plan["days"][0]["items"] = [{
+        "name": "Bogus Discount Flight",
+        "category": "flight",
+        "unit_price": 75.00,
+        "quantity": 1,
+        "unit_label": "flight",
+        "per_traveler": False,
+        "currency": "USD",
+        "source": "web",
+        "source_id": "r2",
+        "price_basis": "lowest_any_date",
+        "evidence": {"quote": "Save $75 on flights today"},
+    }]
+
+    def mock_dispatch_with_discount(name, args):
+        if name == "get_weather":
+            w = make_mock_dispatch()(name, args)
+            w["latitude"] = 48.8534
+            w["longitude"] = 2.3488
+            return w
+        if name == "search_prices":
+            return {
+                "results": [
+                    {"url": "https://www.booking.com/deal", "content": "Double room rate is 100.00 USD per night."},
+                    {"url": "https://us.trip.com/paris", "content": "Save $75 on flights today"},
+                ]
+            }
+        return make_mock_dispatch()(name, args)
+
+    def mock_llm_always_bad(**kwargs):
+        return LLMResponse(provider="groq", model="openai/gpt-oss-120b", tool_args=copy.deepcopy(bad_plan))
+
+    with patch("app.agent.orchestrator.dispatch", side_effect=mock_dispatch_with_discount), \
+         patch("app.agent.orchestrator.geocode_city", return_value=(51.5074, -0.1278)), \
+         patch("app.config.Config.MAX_LLM_CALLS", 2):
+        events = list(run_agent(sample_request, llm_chat=mock_llm_always_bad))
+
+    final_events = [e for e in events if e["type"] == "final"]
+    assert len(final_events) == 1
+    unpriced = final_events[0]["data"]["itinerary"].unpriced
+    assert any(
+        u.name == "Bogus Discount Flight" and "the number appears as a fee or discount, not a fare" in u.reason
+        for u in unpriced
+    )

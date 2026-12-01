@@ -1,10 +1,12 @@
 import os
 import time
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 import httpx
 from ..services.cache import cached_tool
+from ..services.trust import get_trusted_domains, is_host_in_domains, is_host_trusted
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+TAVILY_MAX_INCLUDE_DOMAINS = 300
 TIMEOUT_SECONDS = 10.0
 
 
@@ -46,8 +48,14 @@ def _request_with_retry(method: str, url: str, max_retries: int = 3, **kwargs) -
 
 
 @cached_tool()
-def search_prices(query: str) -> Union[SearchResults, Dict[str, str]]:
+def search_prices(
+    query: str,
+    include_domains: Optional[List[str]] = None,
+    trusted_category: Optional[str] = None,
+) -> Union[SearchResults, Dict[str, str]]:
     """Searches live web pricing evidence using Tavily.
+    For flight and lodging queries, passes include_domains (chunked up to 300 per request)
+    and filters every returned result in code via the shared trust helper.
     Returns a list of {title, url, content} and nothing else.
     Does NOT parse prices in code.
     Returns {"error": "..."} if key is missing or request fails.
@@ -59,34 +67,71 @@ def search_prices(query: str) -> Union[SearchResults, Dict[str, str]]:
     if not query or not str(query).strip():
         return {"error": "Search query is required"}
 
-    payload = {
-        "api_key": api_key,
-        "query": str(query).strip(),
-        "search_depth": "basic",
-        "max_results": 5,
-    }
+    domains_list: List[str] = []
+    if include_domains:
+        domains_list = [str(d).strip() for d in include_domains if str(d).strip()]
+    elif trusted_category in ("flight", "flights", "lodging", "hotel", "hotels"):
+        domains_list = get_trusted_domains(trusted_category)
+
+    # Chunk into batches of at most TAVILY_MAX_INCLUDE_DOMAINS (300) within search cap
+    max_chunks = max(1, int(os.getenv("SEARCH_CAP_BASE", "5")))
+    if domains_list:
+        chunks = [
+            domains_list[i:i + TAVILY_MAX_INCLUDE_DOMAINS]
+            for i in range(0, len(domains_list), TAVILY_MAX_INCLUDE_DOMAINS)
+        ][:max_chunks]
+    else:
+        chunks = [[]]
+
+    cleaned_results = SearchResults()
+    seen_urls = set()
 
     try:
-        resp = _request_with_retry("POST", TAVILY_SEARCH_URL, json=payload)
-        if resp.status_code == 401:
-            return {"error": "Invalid TAVILY_API_KEY"}
-        elif resp.status_code != 200:
-            return {"error": f"Tavily API error: HTTP {resp.status_code}"}
+        for chunk in chunks:
+            payload: Dict[str, Any] = {
+                "api_key": api_key,
+                "query": str(query).strip(),
+                "search_depth": "basic",
+                "max_results": 5,
+            }
+            if chunk:
+                payload["include_domains"] = chunk
 
-        data = resp.json()
-        raw_results = data.get("results", [])
+            resp = _request_with_retry("POST", TAVILY_SEARCH_URL, json=payload)
+            if resp.status_code == 401:
+                return {"error": "Invalid TAVILY_API_KEY"}
+            elif resp.status_code != 200:
+                return {"error": f"Tavily API error: HTTP {resp.status_code}"}
 
-        # Returns at most 5 results with 800 characters each, truncated inside the tool
-        cleaned_results = SearchResults()
-        if isinstance(raw_results, list):
-            for item in raw_results[:5]:
-                if not isinstance(item, dict):
-                    continue
-                cleaned_results.append({
-                    "title": str(item.get("title", "")),
-                    "url": str(item.get("url", "")),
-                    "content": str(item.get("content", ""))[:800],
-                })
+            data = resp.json()
+            raw_results = data.get("results", [])
+
+            if isinstance(raw_results, list):
+                for item in raw_results:
+                    if not isinstance(item, dict):
+                        continue
+                    url = str(item.get("url", "")).strip()
+                    if not url or url in seen_urls:
+                        continue
+
+                    # Code-level trust filtering (never rely on provider alone)
+                    if trusted_category in ("flight", "flights", "lodging", "hotel", "hotels"):
+                        if not is_host_trusted(url, trusted_category):
+                            continue
+                    elif domains_list:
+                        if not is_host_in_domains(url, domains_list):
+                            continue
+
+                    seen_urls.add(url)
+                    cleaned_results.append({
+                        "title": str(item.get("title", "")),
+                        "url": url,
+                        "content": str(item.get("content", ""))[:800],
+                    })
+                    if len(cleaned_results) >= 5:
+                        break
+            if len(cleaned_results) >= 5:
+                break
 
         return cleaned_results
     except httpx.TimeoutException:

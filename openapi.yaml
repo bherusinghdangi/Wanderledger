@@ -146,3 +146,69 @@ components:
                 type: integer
               seconds:
                 type: number
+    CostItem:
+      type: object
+      required:
+        - name
+        - category
+        - unit_price
+        - quantity
+        - unit_label
+        - per_traveler
+        - currency
+        - source
+      properties:
+        name:
+          type: string
+        category:
+          type: string
+          enum: [flight, lodging, food, activity, transport, other]
+        unit_price:
+          type: number
+        quantity:
+          type: number
+        unit_label:
+          type: string
+        per_traveler:
+          type: boolean
+        currency:
+          type: string
+        source:
+          type: string
+          enum: [web, llm_estimate]
+        source_host:
+          type: string
+          nullable: true
+          description: Normalized hostname of the cited price source
+        source_trusted:
+          type: boolean
+          description: Whether the source host is on the trusted allowlist for its category
+        price_basis:
+          type: string
+          enum: [specific_dates, lowest_any_date, typical, unknown]
+        trip_type:
+          type: string
+          nullable: true
+          enum: [round_trip, one_way, unknown]
+        evidence:
+          type: object
+          nullable: true
+          properties:
+            url:
+              type: string
+            quote:
+              type: string
+    Unpriced:
+      type: object
+      required:
+        - name
+        - category
+        - reason
+      properties:
+        name:
+          type: string
+        category:
+          type: string
+          enum: [flight, lodging, food, activity, transport, other]
+        reason:
+          type: string

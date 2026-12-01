@@ -42,6 +42,14 @@ class CostItem(BaseModel):
         default=None,
         description="Trip type for flights ('round_trip', 'one_way', 'unknown'), flights only",
     )
+    source_host: Optional[str] = Field(
+        default=None,
+        description="Normalized hostname of the cited price source",
+    )
+    source_trusted: bool = Field(
+        default=False,
+        description="Whether the source host is on the trusted allowlist for its category",
+    )
 
     @field_validator("price_basis", mode="before")
     @classmethod

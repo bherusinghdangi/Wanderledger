@@ -18,12 +18,13 @@ from ..llm.client import (
     execute_chain_call,
     governor,
 )
-from ..schemas.itinerary import CostItem, Day, Itinerary
+from ..schemas.itinerary import CostItem, Day, Itinerary, Unpriced
 from ..schemas.trip_request import TripRequest
-from ..tools.currency import get_rates
+from ..services.trust import get_trusted_domains, is_host_trusted, normalize_host
+from ..tools.currency import get_exchange_rates, get_rates
 from ..tools.places import search_places
 from ..tools.prices import search_prices
-from ..tools.weather import get_weather
+from ..tools.weather import geocode_city, get_weather
 from .prompts import (
     SYNTHESIS_SYSTEM_PROMPT,
     build_fact_pack_user_prompt,
@@ -44,7 +45,9 @@ from .verification import (
     PER_TRAVELER_REGEX,
     ROUND_TRIP_REGEX,
     RunContext,
+    check_plausibility,
     collapse_whitespace,
+    find_price_matches,
     match_price_in_quote,
     quote_contains_date_in_range,
     verify_activity,
@@ -160,6 +163,16 @@ def build_research_queries(req: TripRequest) -> List[str]:
     return queries[:search_cap]
 
 
+def _infer_query_category(query: str) -> str:
+    """Infers whether a pricing search query is for 'flight', 'lodging', or 'other'."""
+    ql = str(query or "").lower()
+    if "flight" in ql or "airfare" in ql:
+        return "flight"
+    if "lodging" in ql or "hotel" in ql or "hostel" in ql:
+        return "lodging"
+    return "other"
+
+
 def build_fact_pack(
     req: TripRequest,
     weather_res: Any,
@@ -226,19 +239,33 @@ def build_fact_pack(
                 "kinds": kinds_first_two,
             })
 
-    # 4. Price results as {id: "r1", host, content (300 chars max)} with at most 4 results per query
+    # 4. Price results as {id: "r1", host, trusted, content (300 chars max)}
+    # Include only trusted results for flights and lodging (trusted: true);
+    # other categories may use any host (trusted: false).
     price_items = []
     r_idx = 1
     for query, res in price_results:
+        q_cat = _infer_query_category(query)
         items = res.get("results", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
-        for item in items[:2]:
+        kept_for_query = 0
+        for item in items:
+            if kept_for_query >= 2:
+                break
             if isinstance(item, dict) and item.get("url"):
                 url = str(item["url"]).strip()
+                if q_cat in ("flight", "lodging"):
+                    if not is_host_trusted(url, q_cat):
+                        continue
+                    is_trusted = True
+                else:
+                    is_trusted = False
+
                 raw_content = str(item.get("content", ""))
                 truncated_content = raw_content[:300]
-                host = urlparse(url).netloc or "web"
+                host = normalize_host(url) or urlparse(url).netloc or "web"
                 r_id = f"r{r_idx}"
                 r_idx += 1
+                kept_for_query += 1
 
                 ctx.source_map[r_id] = url
                 ctx.web_results[url] = truncated_content
@@ -247,6 +274,7 @@ def build_fact_pack(
                 price_items.append({
                     "id": r_id,
                     "host": host,
+                    "trusted": is_trusted,
                     "content": truncated_content,
                 })
 
@@ -361,23 +389,10 @@ def map_source_ids_to_urls(
                                     u_price = it.get("unit_price")
                                     p_idx = -1
                                     if u_price is not None:
-                                        p_str = str(int(u_price)) if isinstance(u_price, (int, float, Decimal)) and u_price % 1 == 0 else str(u_price)
-                                        p_idx = stored_content.find(p_str)
-                                        if p_idx == -1:
-                                            for match in re.finditer(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", stored_content):
-                                                if match_price_in_quote(match.group(0), Decimal(str(u_price))):
-                                                    p_idx = match.start()
-                                                    break
-                                        if p_idx == -1 and isinstance(u_price, (int, float, Decimal)) and u_price > 100:
-                                            # Check if model converted currency or passed cents (e.g. 18000 for 180)
-                                            cand_div = Decimal(str(u_price)) / 100
-                                            for match in re.finditer(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", stored_content):
-                                                if match_price_in_quote(match.group(0), cand_div):
-                                                    p_idx = match.start()
-                                                    it["unit_price"] = cand_div
-                                                    u_price = cand_div
-                                                    break
-                                    
+                                        matches = find_price_matches(stored_content, Decimal(str(u_price)))
+                                        if matches:
+                                            p_idx = matches[0]["start"]
+
                                     if p_idx != -1:
                                         start_idx = max(0, p_idx - 30)
                                         end_idx = min(len(stored_content), p_idx + 50)
@@ -412,6 +427,16 @@ def map_source_ids_to_urls(
                                     it["per_traveler"] = False
 
                                 it["evidence"] = ev
+                                cat_str = str(it.get("category") or "").strip().lower()
+                                it["source_host"] = normalize_host(real_url) if real_url else None
+                                it["source_trusted"] = (
+                                    is_host_trusted(real_url, cat_str)
+                                    if (real_url and cat_str in ("flight", "lodging"))
+                                    else False
+                                )
+                            else:
+                                it["source_host"] = None
+                                it["source_trusted"] = False
 
                             clean_items.append(it)
                     d["items"] = clean_items
@@ -420,14 +445,43 @@ def map_source_ids_to_urls(
     return out
 
 
+def _ensure_usd_rates(itinerary: Itinerary, ctx: RunContext, current_rates: Dict[str, Decimal]) -> None:
+    """Populates ctx.usd_rates for all non-USD currencies in the itinerary using real exchange rates."""
+    base_curr = itinerary.currency.strip().upper()
+    if base_curr == "USD":
+        for k, v in current_rates.items():
+            if k.upper() != "USD" and k.upper() not in ctx.usd_rates:
+                ctx.usd_rates[k.upper()] = Decimal(str(v))
+
+    needed = set()
+    for d in itinerary.days:
+        for itm in d.items:
+            c = itm.currency.strip().upper()
+            if c != "USD" and c not in ctx.usd_rates:
+                needed.add(c)
+
+    for c in sorted(needed):
+        try:
+            res = get_exchange_rates(base=c, symbols="USD")
+            if isinstance(res, dict) and "error" not in res:
+                usd_val = res.get("rates", {}).get("USD")
+                if usd_val is not None:
+                    ctx.usd_rates[c] = Decimal(str(usd_val))
+        except Exception:
+            pass
+
+
 def _validate_and_check(
     args: Dict[str, Any],
     req: TripRequest,
     ctx: RunContext,
     fx_rates: Dict[str, Decimal],
     allow_llm_estimates: bool,
+    demote_rejected: bool = False,
 ) -> Tuple[Optional[Itinerary], Optional[Any], Optional[Dict[str, Any]], List[str], bool, Decimal]:
-    """Validates places, evidence quotes, and evaluates budget math.
+    """Validates places, evidence quotes, plausibility, and evaluates budget math.
+    When demote_rejected=True (after final attempt), rejected items are moved to unpriced
+    with their specific rejection reasons instead of failing the run.
     Returns: (itinerary_obj, verdict, summary, error_strings, is_over_budget, over_by)
     """
     mapped_args = map_source_ids_to_urls(args, ctx, req=req)
@@ -438,28 +492,7 @@ def _validate_and_check(
     except Exception as val_err:
         return None, None, None, [f"Schema validation error: {str(val_err)[:150]}"], False, Decimal("0.00")
 
-    errors: List[str] = []
-
-    # 1. Verify scheduled activities against OpenTripMap places in ctx
-    for d in itinerary.days:
-        for act in d.activities:
-            err = verify_activity(act, ctx)
-            if err:
-                errors.append(err)
-
-    # 2. Verify evidence quotes against stored truncated content in ctx
-    for d in itinerary.days:
-        for itm in d.items:
-            if itm.source == "llm_estimate" and not allow_llm_estimates:
-                errors.append(f"Item '{itm.name}' uses source='llm_estimate', but estimates are disabled.")
-            elif itm.source == "web":
-                item_errs = verify_evidence(itm, ctx, trip_start=req.start_date, trip_end=req.end_date)
-                errors.extend(item_errs)
-
-    if errors:
-        return itinerary, None, None, errors[:5], False, Decimal("0.00")
-
-    # 3. Budget checks and summaries
+    # Fetch FX rates before plausibility checks so USD conversion uses real rates
     current_rates = dict(fx_rates)
     try:
         itin_rates = get_rates(itinerary)
@@ -467,6 +500,63 @@ def _validate_and_check(
             current_rates.update(itin_rates)
     except Exception:
         pass
+    _ensure_usd_rates(itinerary, ctx, current_rates)
+
+    errors: List[str] = []
+
+    # 1. Verify scheduled activities against OpenTripMap places in ctx
+    for d in itinerary.days:
+        kept_acts = []
+        for act in d.activities:
+            act_errs = verify_activity(act, ctx)
+            if act_errs:
+                if not demote_rejected:
+                    errors.extend(act_errs)
+            else:
+                kept_acts.append(act)
+        if demote_rejected:
+            d.activities = kept_acts
+
+    # 2. Verify evidence quotes, semantics, and plausibility
+    for d in itinerary.days:
+        kept_items = []
+        for itm in d.items:
+            if itm.source == "llm_estimate" and not allow_llm_estimates:
+                reason = f"Item '{itm.name}' uses source='llm_estimate', but estimates are disabled."
+                if demote_rejected:
+                    itinerary.unpriced.append(Unpriced(name=itm.name, category=itm.category, reason=reason))
+                else:
+                    errors.append(reason)
+                    kept_items.append(itm)
+                continue
+
+            if itm.source == "web":
+                item_errs = verify_evidence(itm, ctx, trip_start=req.start_date, trip_end=req.end_date)
+                if item_errs:
+                    if demote_rejected:
+                        itinerary.unpriced.append(
+                            Unpriced(name=itm.name, category=itm.category, reason="; ".join(item_errs))
+                        )
+                    else:
+                        errors.extend(item_errs)
+                        kept_items.append(itm)
+                    continue
+
+                # Check if plausibility cannot be checked due to missing coords/rates -> do NOT guess
+                _, plaus_unpriced_reason = check_plausibility(itm, ctx)
+                if plaus_unpriced_reason:
+                    itinerary.unpriced.append(
+                        Unpriced(name=itm.name, category=itm.category, reason=plaus_unpriced_reason)
+                    )
+                    continue
+
+            kept_items.append(itm)
+        d.items = kept_items
+
+    if errors and not demote_rejected:
+        return itinerary, None, None, errors[:5], False, Decimal("0.00")
+
+    # 3. Budget checks and summaries
     summary_res = summarize(itinerary, current_rates, req.travelers)
     summary = summary_res._asdict() if hasattr(summary_res, "_asdict") else summary_res
     verdict = check_budget(summary_res.total, req.budget)
@@ -512,11 +602,8 @@ def run_agent(
 
     req_id = getattr(req, "id", None) or uuid.uuid4().hex[:8]
 
-    # Pre-fetch FX rates deterministically in code
-    try:
-        fx_rates = get_rates(req.currency)
-    except Exception:
-        fx_rates = {req.currency: Decimal("1.00")}
+    # Pre-fetch base FX state
+    fx_rates: Dict[str, Decimal] = {req.currency: Decimal("1.00")}
 
     # =========================================================================
     # STAGE 1: RESEARCH (Code, no LLM, in parallel with ThreadPoolExecutor)
@@ -545,7 +632,11 @@ def run_agent(
         })
 
     # Execute parallel research via ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=7) as executor:
+    need_origin_geocode = (
+        ctx.origin_coords is None
+        and req.origin.strip().lower() != req.destination.strip().lower()
+    )
+    with ThreadPoolExecutor(max_workers=8) as executor:
         fut_weather = executor.submit(
             dispatch,
             "get_weather",
@@ -563,11 +654,36 @@ def run_agent(
                 "interests": req.interests,
             },
         )
-        price_futs = [(q, executor.submit(dispatch, "search_prices", {"query": q})) for q in research_queries]
+        fut_orig_geo = executor.submit(geocode_city, req.origin) if need_origin_geocode else None
+        price_futs = []
+        for q in research_queries:
+            q_cat = _infer_query_category(q)
+            sp_args: Dict[str, Any] = {"query": q}
+            if q_cat in ("flight", "lodging"):
+                sp_args["include_domains"] = get_trusted_domains(q_cat)
+                sp_args["trusted_category"] = q_cat
+            price_futs.append((q, executor.submit(dispatch, "search_prices", sp_args)))
 
         weather_res = fut_weather.result()
         places_res = fut_places.result()
+        orig_geo_res = fut_orig_geo.result() if fut_orig_geo is not None else None
         price_results = [(q, fut.result()) for q, fut in price_futs]
+
+    # Store geocoded coordinates in RunContext without guessing
+    if ctx.destination_coords is None and isinstance(weather_res, dict):
+        w_lat = weather_res.get("latitude")
+        w_lon = weather_res.get("longitude")
+        if w_lat is not None and w_lon is not None and "note" not in weather_res:
+            ctx.destination_coords = (float(w_lat), float(w_lon))
+    if ctx.destination_coords is None:
+        dest_geo = geocode_city(req.destination)
+        if dest_geo is not None:
+            ctx.destination_coords = dest_geo
+    if ctx.origin_coords is None:
+        if req.origin.strip().lower() == req.destination.strip().lower():
+            ctx.origin_coords = ctx.destination_coords
+        elif orig_geo_res is not None:
+            ctx.origin_coords = orig_geo_res
 
     # Emit tool_end events
     yield _format_event("tool_end", {"tool": "get_weather", "name": "get_weather", "result": weather_res})
@@ -734,6 +850,18 @@ def run_agent(
         except Exception as repair_err:
             logger.warning("Repair LLM call failed: %s", repair_err)
 
+    # If still rejected after final attempt, demote rejected items to unpriced with specific reasons
+    if best_verified_plan is None and current_args:
+        itin, verdict, summary, demote_errs, is_over, over_by = _validate_and_check(
+            current_args, req, ctx, fx_rates, estimates_allowed, demote_rejected=True
+        )
+        if itin is not None and not demote_errs:
+            best_verified_plan = itin
+            best_summary = summary
+            best_verdict = verdict
+            best_cost = Decimal(str(summary.get("total", "999999999.00")))
+            errors = []
+
     # =========================================================================
     # STAGE 6: OVER BUDGET (If over budget and calls remain)
     # =========================================================================
@@ -756,22 +884,39 @@ def run_agent(
         cheaper_items = []
         r_extra_idx = len(ctx.source_map) + 1
         with ThreadPoolExecutor(max_workers=2) as executor:
-            e_futs = [(eq, executor.submit(dispatch, "search_prices", {"query": eq})) for eq in extra_queries]
+            e_futs = []
+            for eq in extra_queries:
+                eq_cat = _infer_query_category(eq)
+                sp_args: Dict[str, Any] = {"query": eq}
+                if eq_cat in ("flight", "lodging"):
+                    sp_args["include_domains"] = get_trusted_domains(eq_cat)
+                    sp_args["trusted_category"] = eq_cat
+                e_futs.append((eq, executor.submit(dispatch, "search_prices", sp_args)))
             for eq, fut in e_futs:
                 yield _format_event("tool_start", {"tool": "search_prices", "name": "search_prices", "args": {"query": eq}, "stage": "Searching prices"})
                 e_res = fut.result()
                 yield _format_event("tool_end", {"tool": "search_prices", "name": "search_prices", "result": e_res})
                 e_items = e_res.get("results", []) if isinstance(e_res, dict) else (e_res if isinstance(e_res, list) else [])
-                for e_item in e_items[:3]:
+                eq_cat = _infer_query_category(eq)
+                for e_item in e_items:
+                    if len([c for c in cheaper_items if True]) >= 6:
+                        break
                     if isinstance(e_item, dict) and e_item.get("url"):
                         e_url = str(e_item["url"]).strip()
+                        if eq_cat in ("flight", "lodging") and not is_host_trusted(e_url, eq_cat):
+                            continue
                         e_trunc = str(e_item.get("content", ""))[:300]
                         e_id = f"r{r_extra_idx}"
                         r_extra_idx += 1
                         ctx.source_map[e_id] = e_url
                         ctx.web_results[e_url] = e_trunc
                         ctx.web_results[e_id] = e_trunc
-                        cheaper_items.append({"id": e_id, "host": urlparse(e_url).netloc, "content": e_trunc})
+                        cheaper_items.append({
+                            "id": e_id,
+                            "host": normalize_host(e_url) or urlparse(e_url).netloc,
+                            "trusted": eq_cat in ("flight", "lodging"),
+                            "content": e_trunc,
+                        })
 
         # Format revision guidance
         by_category = summary.get("by_category", {}) if summary else {}

@@ -90,3 +90,7 @@ class Config:
     ALLOW_LLM_ESTIMATES = os.getenv("ALLOW_LLM_ESTIMATES", "true").lower() in ("true", "1", "yes")
     MAX_STEPS = int(os.getenv("MAX_STEPS", "12"))
     MAX_REPLANS = int(os.getenv("MAX_REPLANS", "2"))
+
+    # Implausibility guards (configurable sanity limits, not price data)
+    FLIGHT_MIN_USD_PER_KM = float(os.getenv("FLIGHT_MIN_USD_PER_KM", "0.008"))
+    LODGING_MIN_USD_PER_NIGHT = float(os.getenv("LODGING_MIN_USD_PER_NIGHT", "3"))

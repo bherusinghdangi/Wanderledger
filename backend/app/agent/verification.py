@@ -1,13 +1,20 @@
 import datetime
 from decimal import Decimal
+import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from ..config import Config
 from ..schemas.itinerary import Activity, Category, CostItem
+from ..services.trust import is_host_trusted, normalize_host
 
 INDICATIVE_TERMS_REGEX = re.compile(r"\b(from|starting|cheapest|lowest|average|typical)\b", re.IGNORECASE)
 ROUND_TRIP_REGEX = re.compile(r"\b(round[\s-]trip|return)\b", re.IGNORECASE)
 ONE_WAY_REGEX = re.compile(r"\b(one[\s-]way)\b", re.IGNORECASE)
 PER_TRAVELER_REGEX = re.compile(r"\b(per\s+(?:person|traveler|adult))\b", re.IGNORECASE)
+FEE_DISCOUNT_CONTEXT_REGEX = re.compile(
+    r"\b(off|save|savings?|discounts?|cashback|coupons?|promos?|offers?|fees?|convenience|charges?|deposits?|refunds?|rewards?|bonus(?:es)?)\b",
+    re.IGNORECASE,
+)
 
 
 def quote_contains_date_in_range(quote: str, start_date: Any, end_date: Any) -> bool:
@@ -95,75 +102,182 @@ def collapse_whitespace(text: str) -> str:
     return " ".join(str(text).split()).strip().lower()
 
 
-def match_price_in_quote(quote: str, unit_price: Decimal) -> bool:
-    """Checks whether the digits of unit_price appear in the quote.
-    Ignores thousands separators; accepts '.' and ',' as decimal marks
-    (so 1,299.00, 1.299,00 and 1299 all match 1299).
+def parse_numeric_token(tok: str) -> List[Decimal]:
+    """Parses a numeric token handling US/UK (1,234.56), EU (1.299,00 / 1.234),
+    and Indian lakh (1,23,456) separators and decimals.
+    Returns candidate Decimal values for the whole token.
     """
-    if not quote:
-        return False
-
-    target = unit_price.normalize() if hasattr(unit_price, "normalize") else Decimal(str(unit_price))
-    target_int = int(unit_price) if unit_price % 1 == 0 else None
-
-    # Find candidate number tokens: digits with optional periods or commas (works even adjacent to currency symbols/units)
-    tokens = re.findall(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", quote)
-
-    for tok in tokens:
-        candidates = set()
-
-        # Interpretation 1: Clean all separators as integer/raw digits
-        cleaned_no_sep = re.sub(r"[.,]", "", tok)
+    candidates: List[Decimal] = []
+    if "." in tok and "," in tok:
+        if tok.rfind(",") > tok.rfind("."):
+            # E.g. 1.299,00 -> '.' is thousands, ',' is decimal
+            std = tok.replace(".", "").replace(",", ".")
+        else:
+            # E.g. 1,299.00 or 1,23,456.00 -> ',' is thousands, '.' is decimal
+            std = tok.replace(",", "")
         try:
-            candidates.add(Decimal(cleaned_no_sep))
+            candidates.append(Decimal(std))
         except Exception:
             pass
-
-        # Interpretation 2: Token contains both '.' and ','
-        if "." in tok and "," in tok:
-            if tok.rfind(",") > tok.rfind("."):
-                # E.g. 1.299,00 -> '.' is thousand, ',' is decimal
-                std = tok.replace(".", "").replace(",", ".")
-            else:
-                # E.g. 1,299.00 -> ',' is thousand, '.' is decimal
-                std = tok.replace(",", "")
+    elif "." in tok:
+        # E.g. 1.299 (thousands) vs 45.50 (decimal)
+        try:
+            candidates.append(Decimal(tok))
+        except Exception:
+            pass
+        if re.match(r"^\d{1,3}(?:\.\d{3})+$", tok):
             try:
-                candidates.add(Decimal(std))
+                candidates.append(Decimal(tok.replace(".", "")))
             except Exception:
                 pass
-        elif "." in tok:
-            # E.g. 45.50 (decimal) OR 1.299 (thousand separator)
+    elif "," in tok:
+        # E.g. 1,23,456 (lakh) or 7,500 (thousands) vs 45,50 (EU decimal)
+        if re.match(r"^\d{1,2}(?:,\d{2})*,\d{3}$", tok) or re.match(r"^\d{1,3}(?:,\d{3})+$", tok):
             try:
-                candidates.add(Decimal(tok))
+                candidates.append(Decimal(tok.replace(",", "")))
             except Exception:
                 pass
+        elif re.match(r"^\d+,\d{1,2}$", tok):
             try:
-                candidates.add(Decimal(tok.replace(".", "")))
-            except Exception:
-                pass
-        elif "," in tok:
-            # E.g. 45,50 (decimal) OR 1,299 (thousand separator)
-            try:
-                candidates.add(Decimal(tok.replace(",", ".")))
-            except Exception:
-                pass
-            try:
-                candidates.add(Decimal(tok.replace(",", "")))
+                candidates.append(Decimal(tok.replace(",", ".")))
             except Exception:
                 pass
         else:
             try:
-                candidates.add(Decimal(tok))
+                candidates.append(Decimal(tok.replace(",", "")))
             except Exception:
                 pass
+            try:
+                candidates.append(Decimal(tok.replace(",", ".")))
+            except Exception:
+                pass
+    else:
+        try:
+            candidates.append(Decimal(tok))
+        except Exception:
+            pass
+    return candidates
 
-        for cand in candidates:
-            if cand == target:
-                return True
-            if target_int is not None and cand == target_int:
-                return True
 
-    return False
+def find_price_matches(quote: str, unit_price: Decimal) -> List[Dict[str, Any]]:
+    """Finds all whole numeric tokens in quote whose normalized value equals unit_price.
+    Returns list of {'start': int, 'end': int, 'token': str}.
+    """
+    if not quote:
+        return []
+
+    target = unit_price.normalize() if hasattr(unit_price, "normalize") else Decimal(str(unit_price))
+    target_int = int(unit_price) if unit_price % 1 == 0 else None
+
+    matches: List[Dict[str, Any]] = []
+    for m in re.finditer(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)", quote):
+        tok = m.group(0)
+        for cand in parse_numeric_token(tok):
+            if cand == target or (target_int is not None and cand == target_int):
+                matches.append({"start": m.start(), "end": m.end(), "token": tok})
+                break
+    return matches
+
+
+def match_price_in_quote(quote: str, unit_price: Decimal) -> bool:
+    """Checks whether unit_price equals a whole numeric token in the quote.
+    Handles currency symbols/codes, thousands separators (1,234 / 1.234 / 1,23,456), and decimals.
+    A substring of a longer number never matches.
+    """
+    return len(find_price_matches(quote, unit_price)) > 0
+
+
+def _detect_currency_codes(text: str) -> set:
+    """Detects currency codes from symbols and ISO codes in a text snippet."""
+    codes = set()
+    if "₹" in text or re.search(r"(?<![A-Za-z])rs\.?(?=\s*\d|\b)", text, re.IGNORECASE) or re.search(r"\binr\b", text, re.IGNORECASE):
+        codes.add("INR")
+    if "€" in text or re.search(r"\beur\b", text, re.IGNORECASE):
+        codes.add("EUR")
+    if "£" in text or re.search(r"\bgbp\b", text, re.IGNORECASE):
+        codes.add("GBP")
+    if re.search(r"(?<![A-Za-z])\$", text) or re.search(r"\bus\$|\busd\b", text, re.IGNORECASE):
+        codes.add("USD")
+    if "¥" in text or re.search(r"\bjpy\b", text, re.IGNORECASE):
+        codes.add("JPY")
+    for m in re.finditer(r"\b([A-Za-z]{3})\b", text):
+        codes.add(m.group(1).upper())
+    return codes
+
+
+def has_matching_currency_marker(quote: str, start: int, end: int, expected_currency: str) -> bool:
+    """Checks whether the matched token has a nearby currency marker matching expected_currency."""
+    exp = str(expected_currency).strip().upper()
+    immediate = quote[max(0, start - 5):min(len(quote), end + 5)]
+    imm_codes = _detect_currency_codes(immediate)
+    known_symbols = {"INR", "EUR", "GBP", "USD", "JPY"}
+    # If an explicit currency symbol/code is immediately adjacent, it must match expected_currency
+    if imm_codes & known_symbols:
+        return exp in imm_codes
+    if exp in imm_codes:
+        return True
+
+    nearby = quote[max(0, start - 20):min(len(quote), end + 20)]
+    return exp in _detect_currency_codes(nearby)
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Computes great-circle distance in kilometers between two (lat, lon) coordinates."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def check_plausibility(item: CostItem, ctx: "RunContext") -> Tuple[Optional[str], Optional[str]]:
+    """Checks flight and lodging price plausibility against configurable USD sanity limits.
+    Returns (rejection_error, unpriced_reason).
+    If coordinates (for flights) or USD exchange rates are unavailable, returns (None, 'plausibility not checked').
+    """
+    if item.source != "web":
+        return None, None
+
+    cat_val = item.category.value if hasattr(item.category, "value") else str(item.category)
+    if cat_val not in ("flight", "lodging"):
+        return None, None
+
+    curr = str(item.currency).strip().upper()
+    if curr == "USD":
+        usd_rate = Decimal("1.0")
+    else:
+        usd_rate = getattr(ctx, "usd_rates", {}).get(curr)
+
+    if cat_val == "flight":
+        orig = getattr(ctx, "origin_coords", None)
+        dest = getattr(ctx, "destination_coords", None)
+        if orig is None or dest is None or usd_rate is None:
+            return None, "plausibility not checked"
+        dist_km = haversine_km(orig[0], orig[1], dest[0], dest[1])
+        amount_usd = float(Decimal(str(item.unit_price)) * Decimal(str(usd_rate)))
+        min_per_km = float(getattr(Config, "FLIGHT_MIN_USD_PER_KM", 0.008))
+        min_usd = min_per_km * dist_km
+        if amount_usd < min_usd:
+            return (
+                f"Flight item '{item.name}' price ${amount_usd:.2f} USD is implausibly low for "
+                f"{dist_km:.0f} km (minimum ${min_usd:.2f} USD at ${min_per_km}/km).",
+                None,
+            )
+
+    elif cat_val == "lodging":
+        if usd_rate is None:
+            return None, "plausibility not checked"
+        amount_usd = float(Decimal(str(item.unit_price)) * Decimal(str(usd_rate)))
+        min_lodging = float(getattr(Config, "LODGING_MIN_USD_PER_NIGHT", 3))
+        if amount_usd < min_lodging:
+            return (
+                f"Lodging item '{item.name}' price ${amount_usd:.2f} USD per night is implausibly low "
+                f"(minimum ${min_lodging:.2f} USD/night).",
+                None,
+            )
+
+    return None, None
 
 
 class RunContext:
@@ -175,13 +289,23 @@ class RunContext:
     - trip_start, trip_end: optional trip date boundaries
     """
 
-    def __init__(self, trip_start: Optional[Any] = None, trip_end: Optional[Any] = None):
+    def __init__(
+        self,
+        trip_start: Optional[Any] = None,
+        trip_end: Optional[Any] = None,
+        origin_coords: Optional[Tuple[float, float]] = None,
+        destination_coords: Optional[Tuple[float, float]] = None,
+        usd_rates: Optional[Dict[str, Decimal]] = None,
+    ):
         self.places: Dict[str, Dict[str, Any]] = {}
         self.web_results: Dict[str, str] = {}
         self.source_map: Dict[str, str] = {}
         self.weather: Optional[Dict[str, Any]] = None
         self.trip_start = trip_start
         self.trip_end = trip_end
+        self.origin_coords = origin_coords
+        self.destination_coords = destination_coords
+        self.usd_rates: Dict[str, Decimal] = dict(usd_rates or {})
 
     def record_tool_result(self, name: str, result: Any) -> None:
         """Records results from search_places, search_prices, and get_weather."""
@@ -264,7 +388,13 @@ def verify_evidence(
         item.evidence.url = url
     quote = item.evidence.quote
 
-    # (a) URL check
+    # (a) URL check & trusted-source allowlist check for flights/lodging
+    cat_val = item.category.value if hasattr(item.category, "value") else str(item.category)
+    if cat_val in ("flight", "lodging") and not is_host_trusted(url, cat_val):
+        failures.append(
+            f"Item '{item.name}': source host not on the trusted list ({normalize_host(url)})."
+        )
+
     if not ctx.has_url(url):
         failures.append(
             f"Item '{item.name}' evidence URL '{url}' was not returned by search_prices in this run."
@@ -274,20 +404,51 @@ def verify_evidence(
         content = ctx.get_content(url)
 
     # (b) Quote substring check
+    quote_in_content = True
     if content is not None:
         norm_quote = collapse_whitespace(quote)
         norm_content = collapse_whitespace(content)
         if norm_quote not in norm_content:
+            quote_in_content = False
             failures.append(
                 f"Item '{item.name}' evidence quote was not found in content from '{url}'. "
                 f"Quote must be an exact substring of the search result."
             )
 
-    # (c) Unit price digits check
-    if not match_price_in_quote(quote, item.unit_price):
+    # (c) Unit price digits, context filter, and currency marker checks
+    cat_val = item.category.value if hasattr(item.category, "value") else str(item.category)
+    price_matches = find_price_matches(quote, item.unit_price)
+    if not price_matches:
         failures.append(
             f"Unit price {item.unit_price} was not found in evidence quote '{quote}' for item '{item.name}'."
         )
+    elif quote_in_content:
+        # Context filter: reject when matched token sits within 40 chars of fee/discount words
+        non_fee_matches = []
+        for pm in price_matches:
+            ctx_window = quote[max(0, pm["start"] - 40):min(len(quote), pm["end"] + 40)]
+            if not FEE_DISCOUNT_CONTEXT_REGEX.search(ctx_window):
+                non_fee_matches.append(pm)
+
+        if not non_fee_matches:
+            failures.append(
+                f"Item '{item.name}': the number appears as a fee or discount, not a fare."
+            )
+        elif cat_val in ("flight", "lodging"):
+            # Currency marker check for flights and lodging
+            curr_matches = [
+                pm for pm in non_fee_matches
+                if has_matching_currency_marker(quote, pm["start"], pm["end"], item.currency)
+            ]
+            if not curr_matches:
+                failures.append(
+                    f"Item '{item.name}': price has no currency marker in the quote matching {item.currency}."
+                )
+
+    # (c2) Plausibility checks (flight distance USD/km and lodging USD/night)
+    plaus_err, _ = check_plausibility(item, ctx)
+    if plaus_err:
+        failures.append(plaus_err)
 
     # (d) Price basis verification:
     # Rule: If the quote contains "from", "starting", "cheapest", "lowest", "average" or "typical",

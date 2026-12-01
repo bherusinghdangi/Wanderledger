@@ -2,23 +2,85 @@ import React, { useState } from 'react';
 import { ExternalLink, ChevronDown, ChevronUp } from 'lucide-react';
 import { Badge } from './ui/Badge';
 
+function normalizeNumericToken(tok) {
+  if (tok.includes('.') && tok.includes(',')) {
+    const std = tok.lastIndexOf(',') > tok.lastIndexOf('.')
+      ? tok.replace(/\./g, '').replace(',', '.')
+      : tok.replace(/,/g, '');
+    return [Number(std)];
+  }
+  if (tok.includes('.')) {
+    const vals = [Number(tok)];
+    if (/^\d{1,3}(?:\.\d{3})+$/.test(tok)) {
+      vals.push(Number(tok.replace(/\./g, '')));
+    }
+    return vals;
+  }
+  if (tok.includes(',')) {
+    if (/^\d{1,2}(?:,\d{2})*,\d{3}$/.test(tok) || /^\d{1,3}(?:,\d{3})+$/.test(tok)) {
+      return [Number(tok.replace(/,/g, ''))];
+    }
+    if (/^\d+,\d{1,2}$/.test(tok)) {
+      return [Number(tok.replace(',', '.'))];
+    }
+    return [Number(tok.replace(/,/g, '')), Number(tok.replace(',', '.'))];
+  }
+  return [Number(tok)];
+}
+
+function renderHighlightedQuote(quote, unitPrice) {
+  if (!quote) return null;
+  const target = Number(unitPrice);
+  if (Number.isNaN(target)) return quote;
+
+  const regex = /(?<!\d)\d+(?:[.,]\d+)*(?!\d)/g;
+  const parts = [];
+  let lastIndex = 0;
+  let match;
+
+  while ((match = regex.exec(quote)) !== null) {
+    const tok = match[0];
+    const parsed = normalizeNumericToken(tok);
+    const isMatch = parsed.some((v) => !Number.isNaN(v) && Math.abs(v - target) < 1e-6);
+    if (isMatch) {
+      if (match.index > lastIndex) {
+        parts.push(quote.slice(lastIndex, match.index));
+      }
+      parts.push(
+        <mark key={match.index} className="quote-highlight">
+          {tok}
+        </mark>
+      );
+      lastIndex = regex.lastIndex;
+    }
+  }
+
+  if (parts.length === 0) return quote;
+  if (lastIndex < quote.length) {
+    parts.push(quote.slice(lastIndex));
+  }
+  return parts;
+}
+
 export function ItemRow({ item, currency = 'USD' }) {
   const [showQuote, setShowQuote] = useState(false);
 
   if (!item) return null;
 
   const isWeb = item.source === 'web';
+  const isVerifiedWeb = isWeb && Boolean(item.evidence?.url && item.evidence?.quote) && item.verified !== false;
   const isApi = item.source === 'api';
   const isEstimate = item.source === 'llm_estimate';
 
-  let hostname = '';
-  if (item.evidence?.url) {
+  let hostname = item.source_host || '';
+  if (!hostname && item.evidence?.url) {
     try {
       hostname = new URL(item.evidence.url).hostname.replace(/^www\./, '');
     } catch (_) {
       hostname = item.evidence.url;
     }
   }
+  const isTrustedSource = isVerifiedWeb && Boolean(item.source_trusted);
 
   const basisMap = {
     specific_dates: { label: 'Price for your dates', className: 'basis-specific' },
@@ -43,13 +105,17 @@ export function ItemRow({ item, currency = 'USD' }) {
           </span>
           <span className="item-unit">
             /{item.quantity} {item.unit_label}
-            {item.per_traveler ? ' (per traveler)' : ' (traveler basis unspecified)'}
+            {item.per_traveler
+              ? ' (per traveler)'
+              : /\bper\s+ticket\b/i.test(item.evidence?.quote || '')
+                ? ' (per ticket)'
+                : ' (traveler basis unspecified)'}
           </span>
         </div>
       </div>
 
       <div className="item-badge-row">
-        {isWeb && <Badge variant="verified" label="Source-cited" />}
+        {isTrustedSource && <Badge variant="verified" label="Trusted source" />}
         {isApi && <Badge variant="live" />}
         {isEstimate && <Badge variant="estimate" />}
 
@@ -100,7 +166,7 @@ export function ItemRow({ item, currency = 'USD' }) {
 
       {showQuote && item.evidence?.quote && (
         <div className="why-price-panel">
-          <blockquote className="quote-text">"{item.evidence.quote}"</blockquote>
+          <blockquote className="quote-text">"{renderHighlightedQuote(item.evidence.quote, item.unit_price)}"</blockquote>
         </div>
       )}
     </div>
