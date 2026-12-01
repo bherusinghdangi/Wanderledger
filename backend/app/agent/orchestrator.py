@@ -148,7 +148,7 @@ def build_research_queries(req: TripRequest) -> List[str]:
         queries.append(f"{req.destination} flight excursion {flight_type} {month_year} price")
 
     # 2. Lodging for travel style
-    queries.append(f"{req.style} hotel lodging in {req.destination} per night price {month_year}")
+    queries.append(f"{req.style} hotels in {req.destination} price per night {req.currency}")
 
     # 3. Daily food cost
     queries.append(f"daily food and meal cost in {req.destination} {req.style} budget price")
@@ -197,6 +197,7 @@ def build_fact_pack(
         "travelers": req.travelers,
         "interests": req.interests,
         "style": req.style,
+        "trip_type": getattr(req, "trip_type", "round_trip"),
     }
 
     # 2. Weather per day
@@ -244,39 +245,49 @@ def build_fact_pack(
     # other categories may use any host (trusted: false).
     price_items = []
     r_idx = 1
+    _price_hint_re = re.compile(r"(?:[₹$€£¥]|INR|USD|EUR|GBP|Rs\.?)\s*\d|\d[\d,.]*\s*(?:INR|USD|EUR|GBP|per\s+night|per\s+person)", re.IGNORECASE)
     for query, res in price_results:
         q_cat = _infer_query_category(query)
         items = res.get("results", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
-        kept_for_query = 0
+        # Filter first, then prefer items that actually contain a price snippet
+        candidates = []
         for item in items:
-            if kept_for_query >= 2:
-                break
-            if isinstance(item, dict) and item.get("url"):
-                url = str(item["url"]).strip()
-                if q_cat in ("flight", "lodging"):
-                    if not is_host_trusted(url, q_cat):
-                        continue
-                    is_trusted = True
-                else:
-                    is_trusted = False
+            if not (isinstance(item, dict) and item.get("url")):
+                continue
+            url = str(item["url"]).strip()
+            if q_cat in ("flight", "lodging"):
+                if not is_host_trusted(url, q_cat):
+                    continue
+                is_trusted = True
+            else:
+                is_trusted = False
+            raw_content = str(item.get("content", ""))
+            m_price = _price_hint_re.search(raw_content)
+            candidates.append((bool(m_price), m_price.start() if m_price else 0, url, raw_content, is_trusted))
 
-                raw_content = str(item.get("content", ""))
+        # Sort so results with price numbers come first (stable sort preserves search order otherwise)
+        candidates.sort(key=lambda c: not c[0])
+
+        for has_price, p_pos, url, raw_content, is_trusted in candidates[:2]:
+            if has_price and p_pos > 220:
+                start_w = max(0, p_pos - 100)
+                truncated_content = raw_content[start_w:start_w + 300]
+            else:
                 truncated_content = raw_content[:300]
-                host = normalize_host(url) or urlparse(url).netloc or "web"
-                r_id = f"r{r_idx}"
-                r_idx += 1
-                kept_for_query += 1
+            host = normalize_host(url) or urlparse(url).netloc or "web"
+            r_id = f"r{r_idx}"
+            r_idx += 1
 
-                ctx.source_map[r_id] = url
-                ctx.web_results[url] = truncated_content
-                ctx.web_results[r_id] = truncated_content
+            ctx.source_map[r_id] = url
+            ctx.web_results[url] = truncated_content
+            ctx.web_results[r_id] = truncated_content
 
-                price_items.append({
-                    "id": r_id,
-                    "host": host,
-                    "trusted": is_trusted,
-                    "content": truncated_content,
-                })
+            price_items.append({
+                "id": r_id,
+                "host": host,
+                "trusted": is_trusted,
+                "content": truncated_content,
+            })
 
     fact_pack = {
         "request": req_dict,
@@ -521,6 +532,12 @@ def _validate_and_check(
     for d in itinerary.days:
         kept_items = []
         for itm in d.items:
+            if itm.unit_price <= Decimal("0") and (itm.category.value if hasattr(itm.category, "value") else str(itm.category)) in ("flight", "lodging", "food", "transport"):
+                cat_v = itm.category.value if hasattr(itm.category, "value") else str(itm.category)
+                reason = "no trusted-source price found" if cat_v in ("flight", "lodging") else "Price not found in search results"
+                itinerary.unpriced.append(Unpriced(name=itm.name, category=itm.category, reason=reason))
+                continue
+
             if itm.source == "llm_estimate" and not allow_llm_estimates:
                 reason = f"Item '{itm.name}' uses source='llm_estimate', but estimates are disabled."
                 if demote_rejected:

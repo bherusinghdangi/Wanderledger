@@ -24,8 +24,9 @@ STRICT CONSTRAINTS:
    - Never pick numbers from fees, discounts, cashback, coupons, promos, offers, deposits, or refunds.
    - For flights and lodging, the quote MUST contain a currency symbol/code matching `currency` (e.g. ₹/INR, $/USD, €/EUR, £/GBP).
    - If no plausible, non-discount, currency-marked quote from a `trusted: true` source exists for a flight or lodging item, put it in `unpriced` with reason `"no trusted-source price found"` instead of guessing.
+   - NEVER output `unit_price: 0` or `source: "llm_estimate"` when a price is missing — move any unpriced flight, lodging, food, or transport item to `unpriced`.
    - `price_basis`: set to "lowest_any_date", "typical", or "unknown" unless quote explicitly states a date in the trip date range without words like "from", "starting", "cheapest".
-   - `trip_type` (flights only): "round_trip" ONLY if quote contains "round trip", "round-trip", or "return"; "one_way" ONLY if "one way" or "one-way"; otherwise ALWAYS set to "unknown".
+   - `trip_type` (flights only): respect `request.trip_type` (`round_trip` or `one_way`) when choosing the flight quote and fare; set `trip_type` to "round_trip" ONLY if quote contains "round trip", "round-trip", or "return"; "one_way" ONLY if "one way" or "one-way"; otherwise ALWAYS set to "unknown".
    - `per_traveler`: true ONLY if quote has "per person", "per traveler", or "per adult". Otherwise ALWAYS false.
 3. NO ARITHMETIC & EXACT MATCH:
    - Set unit_price to the exact number/digits that appear in the quote (e.g. if quote says "INR 81.468", set unit_price=81468 and currency="INR"). Never calculate totals or convert foreign currencies.

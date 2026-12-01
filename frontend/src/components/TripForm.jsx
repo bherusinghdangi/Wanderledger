@@ -22,6 +22,7 @@ export function TripForm({ onSubmit, disabled }) {
   const [formData, setFormData] = useState({
     origin: '', destination: '', start_date: '', end_date: '',
     budget: '', currency: 'USD', travelers: 1, interests: [], style: 'mid',
+    trip_type: 'round_trip',
   });
   const [errors, setErrors] = useState({});
 
@@ -98,6 +99,21 @@ export function TripForm({ onSubmit, disabled }) {
               className={errors.destination ? 'input-error' : ''}
             />
             {errors.destination && <span className="field-error-msg">{errors.destination}</span>}
+          </div>
+        </div>
+        <div className="form-row" style={{ marginTop: '10px' }}>
+          <div className="field-block">
+            <label>Flight Trip Type</label>
+            <SegmentedControl
+              options={[
+                { value: 'round_trip', label: 'Round-trip' },
+                { value: 'one_way', label: 'One-way' },
+              ]}
+              value={formData.trip_type}
+              onChange={(val) => setFormData((p) => ({ ...p, trip_type: val }))}
+              disabled={disabled}
+              ariaLabel="Flight Trip Type"
+            />
           </div>
         </div>
       </div>

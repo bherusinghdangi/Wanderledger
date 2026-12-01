@@ -123,6 +123,10 @@ components:
           type: string
           enum: [budget, mid, luxury]
           default: budget
+        trip_type:
+          type: string
+          enum: [round_trip, one_way]
+          default: round_trip
     ServedBy:
       type: object
       properties:
